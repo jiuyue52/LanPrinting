@@ -18,6 +18,9 @@ import os
 
 from PIL import Image, ImageStat
 
+PIL_BICUBIC = getattr(getattr(Image, 'Resampling', Image), 'BICUBIC')
+PIL_LANCZOS = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS')
+
 # 方向检测参数：
 # 主判据为"文字行方向"——横排文字的行投影标准差大于列投影，竖排反之。
 # 该方法对纯文字文档同样有效，不依赖表格线。表格线方向作为辅助佐证，
@@ -544,12 +547,12 @@ def deskew(image, angle, fill=None):
                                           max(2, image.size[1] // 20))))
         fill = tuple(int(v) for v in stat.mean) if image.mode == 'RGB' else int(stat.mean[0])
     try:
-        return image.rotate(angle, resample=Image.BICUBIC, expand=True, fillcolor=fill)
+        return image.rotate(angle, resample=PIL_BICUBIC, expand=True, fillcolor=fill)
     except TypeError:
         # 老版本 Pillow 无 fillcolor 参数：先铺背景色再旋转
         canvas = Image.new(image.mode, image.size, fill)
         canvas.paste(image, (0, 0))
-        return canvas.rotate(angle, resample=Image.BICUBIC, expand=True)
+        return canvas.rotate(angle, resample=PIL_BICUBIC, expand=True)
 
 
 def _fit_to_a4(image, dpi=200, background=(255, 255, 255), auto_landscape=True):
@@ -566,7 +569,7 @@ def _fit_to_a4(image, dpi=200, background=(255, 255, 255), auto_landscape=True):
     scale = min(target_w / float(src_w), target_h / float(src_h))
     new_w = max(1, int(round(src_w * scale)))
     new_h = max(1, int(round(src_h * scale)))
-    resized = image.resize((new_w, new_h), Image.LANCZOS)
+    resized = image.resize((new_w, new_h), PIL_LANCZOS)
 
     mode = image.mode
     bg_value = background[0] if mode in ('L', '1') else background
@@ -619,7 +622,7 @@ def _save_jpeg_with_size_limit(image, out_path, max_bytes=JPEG_TARGET_MAX_BYTES,
         scale = max(JPEG_MIN_SCALE, scale * 0.9)
         new_size = (max(1, int(round(image.size[0] * scale))),
                     max(1, int(round(image.size[1] * scale))))
-        working = image.resize(new_size, Image.LANCZOS)
+        working = image.resize(new_size, PIL_LANCZOS)
 
     # 到达最低质量与最小缩放仍超限：写出最优结果，避免中断扫描
     with open(out_path, 'wb') as fp:

@@ -3,6 +3,10 @@
 #仓库地址：https://github.com/YXuuan/lan-printing_fork
 
 import os
+import html
+import hmac
+import urllib.parse
+import secrets
 from flask import Flask, request, render_template_string, send_from_directory, send_file, redirect, url_for, flash, jsonify, after_this_request
 # 打印相关
 import win32print
@@ -22,6 +26,7 @@ import threading
 import sys
 import pystray
 from PIL import Image, ImageDraw
+PIL_LANCZOS = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS')
 import socket
 import winreg
 import json
@@ -35,7 +40,6 @@ from concurrent.futures import ThreadPoolExecutor
 #编码相关
 import ctypes
 import locale
-import parse
 import chardet
 #系统相关
 import platform
@@ -51,6 +55,11 @@ try:
         sys.path.insert(0, _script_dir)
 except Exception:
     pass
+from file_paths import (
+    max_upload_filename_length,
+    safe_child_path,
+    safe_upload_filename,
+)
 try:
     import scan_image_utils
 except ImportError as _scan_utils_import_error:
@@ -237,9 +246,6 @@ DC_DRIVER = 11
 # 控制台窗口相关全局变量
 CONSOLE_WINDOW = None
 CONSOLE_VISIBLE = True
-
-# IP配置状态跟踪
-IP_CONFIG_STATE = {'is_static': False, 'last_set_ip': None}
 
 # 打印和扫描互斥状态管理
 DEVICE_STATUS = {
@@ -1023,55 +1029,23 @@ def get_available_scanners():
             'available': True
         }]
 
-def cleanup_port_and_restart_wia(port=5000):
-    """强制清理端口占用标记并重启WIA服务"""
+def restart_wia_service():
+    """Restart WIA without terminating other processes or port connections."""
     try:
-        print(f"[CLEANUP] 开始清理端口占用和重启WIA服务...")
-        
-        # 步骤1: 强制关闭占用指定端口的进程
+        print("[CLEANUP] 重启WIA服务；保留所有其他进程和端口连接...")
+
+        # 垃圾回收不会释放其他进程的socket，但可回收本进程中的无引用对象。
         try:
-            print(f"[PORT] 尝试清理端口 {port}...")
-            result = subprocess.run(
-                ['netstat', '-ano'],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                creationflags=subprocess.CREATE_NO_WINDOW
-            )
-            
-            if result.returncode == 0:
-                for line in result.stdout.split('\n'):
-                    if f':{port}' in line and 'ESTABLISHED' in line:
-                        parts = line.split()
-                        if len(parts) > 0:
-                            try:
-                                pid = parts[-1]
-                                subprocess.run(
-                                    ['taskkill', '/F', '/PID', pid],
-                                    capture_output=True,
-                                    timeout=5,
-                                    creationflags=subprocess.CREATE_NO_WINDOW
-                                )
-                                print(f"[PORT] 已清理占用端口 {port} 的进程 (PID: {pid})")
-                            except:
-                                pass
-        except Exception as e:
-            print(f"[WARN] 端口清理异常: {e}")
-        
-        # 步骤2: 强制清理socket状态
-        try:
-            print("[CLEANUP] 清理socket挂起状态...")
             import gc
             gc.collect()
-            print("[CLEANUP] Socket状态已清空")
         except:
             pass
         
-        # 步骤3: 停止WIA服务
+        # Windows Image Acquisition (WIA) 服务的服务名为 stisvc。
         try:
             print("[WIA] 停止WIA服务...")
             result = subprocess.run(
-                ['sc', 'stop', 'wiaservc'],
+                ['sc', 'stop', 'stisvc'],
                 capture_output=True,
                 timeout=10,
                 creationflags=subprocess.CREATE_NO_WINDOW
@@ -1080,14 +1054,15 @@ def cleanup_port_and_restart_wia(port=5000):
                 print("[WIA] WIA服务已停止")
                 import time
                 time.sleep(1)
+            else:
+                print(f"[WARN] WIA服务停止返回码: {result.returncode}")
         except Exception as e:
             print(f"[WARN] 停止WIA服务异常: {e}")
         
-        # 步骤4: 启动WIA服务
         try:
             print("[WIA] 启动WIA服务...")
             result = subprocess.run(
-                ['sc', 'start', 'wiaservc'],
+                ['sc', 'start', 'stisvc'],
                 capture_output=True,
                 timeout=10,
                 creationflags=subprocess.CREATE_NO_WINDOW
@@ -1095,107 +1070,20 @@ def cleanup_port_and_restart_wia(port=5000):
             if result.returncode == 0:
                 print("[WIA] WIA服务已启动")
                 return True
+            print(f"[WARN] WIA服务启动返回码: {result.returncode}")
         except Exception as e:
             print(f"[WARN] 启动WIA服务异常: {e}")
         
-        print("[SUCCESS] 端口和WIA服务清理完成")
-        return True
+        return False
         
     except Exception as e:
-        print(f"[ERROR] 清理端口和重启WIA失败: {e}")
+        print(f"[ERROR] 重启WIA服务失败: {e}")
         return False
 
 def force_release_wia_device():
-    """强制释放被锁定的WIA设备"""
-    import subprocess
+    """尝试重启WIA服务并回收本进程对象，不强制结束系统进程。"""
     try:
-        print("尝试强制释放WIA设备...")
-        
-        # 方法1: 使用 sc 命令停止 WIA 服务（比 net 更可靠）
-        try:
-            result = subprocess.run(['sc', 'stop', 'wiaservc'],
-                                  capture_output=True,
-                                  creationflags=subprocess.CREATE_NO_WINDOW,
-                                  timeout=10)
-            stderr_msg = result.stderr.decode('utf-8', errors='ignore') if result.stderr else ""
-            stdout_msg = result.stdout.decode('utf-8', errors='ignore') if result.stdout else ""
-            
-            print(f"WIA服务停止: 返回码={result.returncode} {stdout_msg.strip()}")
-            
-            import time
-            time.sleep(2)  # 等待服务完全停止
-            
-            # 启动服务
-            result = subprocess.run(['sc', 'start', 'wiaservc'],
-                                  capture_output=True,
-                                  creationflags=subprocess.CREATE_NO_WINDOW,
-                                  timeout=10)
-            stdout_msg = result.stdout.decode('utf-8', errors='ignore') if result.stdout else ""
-            print(f"WIA服务启动: 返回码={result.returncode} {stdout_msg.strip()}")
-            
-            time.sleep(1)
-            return True
-        except Exception as e:
-            print(f"WIA服务重启失败: {e}")
-        
-        # 方法2: 杀死占用扫描仪的进程
-        process_names = [
-            'scanwiz.exe',      # Windows 图片采集向导
-            'wiafbdrv.exe',     # WIA 驱动框架
-            'svchost.exe',      # 可能托管WIA服务
-            'wiaservc.exe',     # WIA 服务可执行文件
-            'mspaint.exe',      # 画图
-            'explorer.exe'      # 文件管理器
-        ]
-        
-        killed_processes = []
-        for process_name in process_names:
-            try:
-                result = subprocess.run(['taskkill', '/F', '/IM', process_name],
-                                     capture_output=True,
-                                     creationflags=subprocess.CREATE_NO_WINDOW,
-                                     timeout=5)
-                if result.returncode == 0:
-                    killed_processes.append(process_name)
-                    print(f"已清理进程: {process_name}")
-            except:
-                pass
-        
-        if killed_processes:
-            print(f"成功清理进程: {', '.join(killed_processes)}")
-            return True
-        
-        # 方法3: 尝试使用 Python 进程管理清理
-        try:
-            import psutil
-            wia_related = ['scanwiz.exe', 'wiafbdrv.exe', 'wiaservc.exe']
-            for proc in psutil.process_iter(['pid', 'name']):
-                try:
-                    if proc.info['name'].lower() in wia_related:
-                        p = psutil.Process(proc.info['pid'])
-                        p.terminate()
-                        print(f"已终止进程: {proc.info['name']}")
-                except:
-                    pass
-            return True
-        except ImportError:
-            print("psutil 未安装，跳过进程管理器方法")
-        except Exception as e:
-            print(f"进程管理器方法失败: {e}")
-        
-        # 方法4: 清理 COM 对象缓存（内存层面）
-        try:
-            import gc
-            import ctypes
-            gc.collect()
-            print("已清理COM对象缓存和内存")
-        except:
-            pass
-        
-        print("WIA设备已释放")
-        import sys
-        sys.stdout.flush()
-        return True
+        return restart_wia_service()
     except Exception as e:
         print(f"强制释放WIA设备异常: {e}")
         print("WIA设备释放失败")
@@ -1287,7 +1175,7 @@ def _inline_compress_scan(filepath, max_bytes=None):
             while scale >= 0.4:
                 small = img.resize(
                     (int(img.width * scale), int(img.height * scale)),
-                    Image.LANCZOS)
+                    PIL_LANCZOS)
                 buf = io.BytesIO()
                 small.save(buf, format='JPEG', quality=75, optimize=True)
                 if buf.tell() <= max_bytes:
@@ -2470,87 +2358,11 @@ def detect_network_mode():
         return "private"
 
 def get_current_ip_config():
-    """获取当前IP配置状态 - 极简版本"""
-    try:
-        current_ip = get_local_ip()
-        if current_ip and current_ip != '127.0.0.1':
-            global IP_CONFIG_STATE
-            dhcp_enabled = not IP_CONFIG_STATE.get('is_static', False)
-            return {
-                'index': '1',
-                'description': '网络适配器',
-                'ip': current_ip,
-                'subnet': '255.255.255.0',
-                'gateway': '',
-                'dhcp_enabled': dhcp_enabled
-            }
-        else:
-            return {}
-    except Exception as e:
-        print(f"获取IP配置失败: {e}")
-        return {}
-
-def set_static_ip(ip_address, subnet_mask='255.255.255.0', gateway=''):
-    """设置静态IP地址 - 简易版本"""
-    try:
-        if not gateway:
-            ip_parts = ip_address.split('.')
-            if len(ip_parts) == 4:
-                gateway = f"{ip_parts[0]}.{ip_parts[1]}.{ip_parts[2]}.1"
-        print(f"设置静态IP: {ip_address}, 网关: {gateway}")
-        adapter_names = ['以太网', 'Ethernet', '本地连接', 'WLAN', 'Wi-Fi']
-        import subprocess
-        for name in adapter_names:
-            try:
-                cmd = f'netsh interface ip set address name="{name}" static {ip_address} {subnet_mask} {gateway}'
-                result = subprocess.run(cmd, shell=True, capture_output=True, text=True, encoding='gbk')
-                if result.returncode == 0:
-                    print(f"设置成功: {name}")
-                    global IP_CONFIG_STATE
-                    IP_CONFIG_STATE['is_static'] = True
-                    IP_CONFIG_STATE['last_set_ip'] = ip_address
-                    import time
-                    time.sleep(2)
-                    return True, f"静态IP设置成功"
-            except Exception:
-                continue
-        return False, "未找到可用的网络适配器或设置失败"
-    except Exception as e:
-        return False, f"设置失败: {str(e)}"
-
-
-def set_dhcp():
-    """启用DHCP动态获取IP - 简易版本"""
-    try:
-        print("启用DHCP...")
-        adapter_names = ['以太网', 'Ethernet', '本地连接', 'WLAN', 'Wi-Fi']
-        import subprocess
-        for name in adapter_names:
-            try:
-                cmd = f'netsh interface ip set address name="{name}" dhcp'
-                result = subprocess.run(cmd, shell=True, capture_output=True, text=True, encoding='gbk')
-                if result.returncode == 0:
-                    print(f"DHCP设置成功: {name}")
-                    global IP_CONFIG_STATE
-                    IP_CONFIG_STATE['is_static'] = False
-                    IP_CONFIG_STATE['last_set_ip'] = None
-                    import time
-                    time.sleep(3)
-                    return True, f"已启用DHCP动态获取IP"
-            except Exception:
-                continue
-        return False, "未找到可用的网络适配器或启用DHCP失败"
-    except Exception as e:
-        return False, f"启用DHCP失败: {str(e)}"
-
-def suggest_static_ip():
-    """建议一个可用的静态IP地址 - 简易版本"""
+    """Return the selected local address without guessing adapter settings."""
     current_ip = get_local_ip()
-    if current_ip and current_ip != '127.0.0.1':
-        ip_parts = current_ip.split('.')
-        if len(ip_parts) == 4:
-            return f"{ip_parts[0]}.{ip_parts[1]}.{ip_parts[2]}.100"
-    return "192.168.1.100"
+    if not current_ip or current_ip == '127.0.0.1':
+        return {}
+    return {'ip': current_ip, 'dhcp_enabled': None}
  
 def detect_remote_desktop():
     """检测是否在远程桌面环境中运行"""
@@ -2785,15 +2597,7 @@ def cancel_print_jobs_by_document(document_name, printer_name=None, cancel_activ
             DEVICE_STATUS['print_start_time'] = None
             DEVICE_STATUS['print_client'] = ''
             
-            # 强制清理端口占用和重启WIA服务
-            print("[CLEANUP] 强制清理后台占用资源...")
-            try:
-                port = getattr(app, 'current_port', 5000)
-                cleanup_port_and_restart_wia(port)
-            except Exception as e:
-                print(f"[WARN] 端口清理异常（非致命）: {e}")
-            
-            # 自动释放WIA设备，避免与扫描冲突
+            # 重启WIA服务并回收本进程对象，避免结束无关进程。
             print("[INFO] 释放WIA扫描设备以避免冲突...")
             try:
                 force_release_wia_device()
@@ -2851,15 +2655,7 @@ def clear_all_print_queues():
             DEVICE_STATUS['print_start_time'] = None
             DEVICE_STATUS['print_client'] = ''
             
-            # 强制清理端口占用和重启WIA服务
-            print("[CLEANUP] 强制清理后台占用资源...")
-            try:
-                port = getattr(app, 'current_port', 5000)
-                cleanup_port_and_restart_wia(port)
-            except Exception as e:
-                print(f"[WARN] 端口清理异常（非致命）: {e}")
-            
-            # 自动释放WIA设备，避免与扫描冲突
+            # 重启WIA服务并回收本进程对象，避免结束无关进程。
             print("[INFO] 释放WIA扫描设备以避免冲突...")
             try:
                 force_release_wia_device()
@@ -2898,6 +2694,7 @@ def get_autostart():
  
 app = Flask(__name__, static_folder=None)
 app.secret_key = 'print_server_secret_key'
+PORT_SETTINGS_TOKEN = secrets.token_hex(32)
 
 # 配置静态文件路由 - 用于提供本地 Bootstrap 文件
 @app.route('/static/<path:filename>')
@@ -3116,14 +2913,6 @@ def api_release_scanner():
     
     try:
         print("执行强制释放扫描仪设备...")
-        
-        # 强制清理端口占用和重启WIA服务
-        print("[CLEANUP] 强制清理后台占用资源...")
-        try:
-            port = getattr(app, 'current_port', 5000)
-            cleanup_port_and_restart_wia(port)
-        except Exception as e:
-            print(f"[WARN] 端口清理异常（非致命）: {e}")
         
         success = force_release_wia_device()
         
@@ -3541,18 +3330,6 @@ def refresh_printer_list():
         return False
 
 HTML = '''
-{% with messages = get_flashed_messages(with_categories=true) %}
-    {% if messages %}
-        <div class="container mt-3">
-            {% for category, msg in messages %}
-                <div class="alert alert-{{category}} alert-dismissible fade show" role="alert">
-                    {{msg}}
-                    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
-                </div>
-            {% endfor %}
-        </div>
-    {% endif %}
-{% endwith %}
 <!doctype html>
 <html lang="zh-cn" spellcheck="false">
 <head>
@@ -3937,12 +3714,142 @@ HTML = '''
         #scanTab .card:hover {
             transform: translateY(-2px);
         }
+
+        /* 统一界面层次：保留现有结构，用更清楚的留白和对比度提升可读性。 */
+        body {
+            background: #f1f5fb;
+            color: #172033;
+        }
+        .container {
+            max-width: 1040px;
+            margin-top: 28px;
+            border: 1px solid #e5eaf2;
+            box-shadow: 0 14px 42px rgba(23, 32, 51, 0.08);
+        }
+        h1 { letter-spacing: -0.025em; }
+        .card {
+            border-color: #e5eaf2;
+            border-radius: 12px;
+            box-shadow: 0 5px 18px rgba(23, 32, 51, 0.055);
+        }
+        .card-header {
+            border-radius: 12px 12px 0 0;
+        }
+        .btn {
+            min-height: 38px;
+            border-radius: 8px;
+            transition: background-color .16s ease, box-shadow .16s ease, transform .16s ease;
+        }
+        .btn:focus, .form-control:focus, .form-select:focus {
+            outline: 2px solid rgba(37, 99, 235, .24);
+            outline-offset: 1px;
+        }
+        .file-drop-area {
+            border-color: #c8d3e3;
+            background: #f8faff;
+        }
+        .file-drop-area:hover, .file-drop-area.drag-over {
+            border-color: #2563eb;
+            background: #eff6ff;
+        }
+        .file-item .file-name, .queue-table .file-name {
+            min-width: 0;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+        }
+        .queue-table { min-width: 620px; }
+        .alert, .form-text, .small { overflow-wrap: anywhere; }
+        .toast-alert {
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 12px;
+        }
+        .modal-title { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+        #scanButton {
+            white-space: normal;
+            overflow-wrap: anywhere;
+            line-height: 1.35;
+            min-height: 44px;
+        }
+        #scanTab .card-header.d-flex {
+            flex-wrap: wrap;
+            gap: .5rem;
+        }
+        .table-responsive {
+            border-radius: 10px;
+        }
+        .mobile-scroll-hint { display: none; }
+        #scannedFilesList .card-header > span {
+            min-width: 0;
+            max-width: 100%;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+        }
+        #scannedFilesList .table td:nth-child(2) {
+            overflow-wrap: anywhere;
+            word-break: break-word;
+        }
+
+        @media (max-width: 575.98px) {
+            .container {
+                width: auto;
+                max-width: none;
+                margin: 12px;
+                padding: 16px;
+                border-radius: 14px;
+            }
+            h1 { font-size: 1.45rem; margin-bottom: 1rem; }
+            .tab-switch-buttons { margin-bottom: 1rem; }
+            .tab-switch-buttons .btn {
+                margin: 0 .2rem;
+                padding: .65rem 1rem;
+            }
+            .file-drop-area { padding: 20px 14px; }
+            .file-item {
+                align-items: flex-start;
+                flex-wrap: wrap;
+                gap: 6px;
+                padding: 10px;
+            }
+            .file-item .file-name { flex-basis: 100%; }
+            .file-item .file-size { margin-left: 0; }
+            .card-body { padding: 1rem; }
+            .queue-table { min-width: 620px; }
+            .tab-switch-buttons .btn,
+            #printTab .btn,
+            #scanTab .btn {
+                min-height: 44px;
+            }
+            .alert { padding: 12px; }
+            .card-header.d-flex { align-items: flex-start; }
+        }
+        @media (max-width: 767.98px) {
+            .mobile-scroll-hint {
+                display: block;
+                padding: 0 .25rem .35rem;
+                color: #64748b;
+                font-size: .8rem;
+            }
+        }
     </style>
 </head>
 <body>
+{% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+        <div class="container mt-3">
+            {% for category, msg in messages %}
+                <div class="alert alert-{{category}} alert-dismissible fade show" role="alert">
+                    {{msg}}
+                    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+                </div>
+            {% endfor %}
+        </div>
+    {% endif %}
+{% endwith %}
 <div class="container">
-    <h1 class="mb-4 text-center">内网打印及扫描服务v2.6</br>
-    <span class="author-info"><a href="https://github.com/YXuuan/lan-printing_fork" target="_blank" style="color: #007bff; text-decoration: none;">【GitHub】</a></span></h1>
+    <h1 class="mb-4 text-center">内网打印及扫描服务 v2.6<br>
+    <span class="author-info"><a href="https://github.com/YXuuan/lan-printing_fork" target="_blank" style="color: #007bff; text-decoration: none;">【上游项目】</a></span></h1>
     
     <!-- 功能切换导航 -->
     <div class="text-center mb-4">
@@ -4154,7 +4061,9 @@ HTML = '''
             </button>
             {% endif %}
         </div>
-        <table class="table table-sm table-hover align-middle mt-2 queue-table">
+        <div class="mobile-scroll-hint">手机上可左右滑动查看队列内容</div>
+        <div class="table-responsive mt-2">
+        <table class="table table-sm table-hover align-middle queue-table">
             <thead class="table-light"><tr><th>文件名</th><th>大小</th><th>上传时间</th><th>操作</th></tr></thead>
             <tbody>
             {% for f in files %}
@@ -4180,11 +4089,12 @@ HTML = '''
                     <td class="text-muted">{{f.time}}</td>
                     <td>
                         <div class="btn-group btn-group-sm" role="group">
-                            <a href="/preview/{{f.name}}" target="_blank" class="btn btn-outline-primary btn-sm" title="预览文件">
+                            <a href="{{url_for('preview_file', filename=f.name)}}" target="_blank" class="btn btn-outline-primary btn-sm" title="预览文件">
                                 ️ 预览
                             </a>
                             <button type="button" class="btn btn-outline-danger btn-sm" 
-                                    onclick="deleteFile('{{f.name}}')" title="从队列中删除">
+                                    data-queue-file="{{f.name}}"
+                                    onclick='deleteFile({{f.name|tojson}})' title="从队列中删除">
                                 ️ 删除
                             </button>
                         </div>
@@ -4203,6 +4113,7 @@ HTML = '''
             {% endfor %}
             </tbody>
         </table>
+        </div>
         
         {% if files %}
         <div class="alert alert-info">
@@ -4966,11 +4877,11 @@ function performScan() {
     .then(response => response.json())
     .then(data => {
         if (data.status !== 'success' || !data.task_id) {
-            scanButton.innerHTML = ` 扫描启动失败：${data.error || '未知错误'}`;
+            scanButton.textContent = `扫描启动失败：${data.error || '未知错误'}`;
             scanButton.className = 'btn btn-danger w-100';
             scanButton.disabled = false;
             setTimeout(() => {
-                scanButton.innerHTML = ' 开始扫描';
+                scanButton.textContent = '开始扫描';
                 scanButton.className = 'btn btn-primary w-100';
             }, 5000);
             return;
@@ -4980,11 +4891,11 @@ function performScan() {
     })
     .catch(error => {
         console.error('扫描请求失败:', error);
-        scanButton.innerHTML = ` 扫描请求失败：${error.message || error}`;
+        scanButton.textContent = `扫描请求失败：${error.message || error}`;
         scanButton.className = 'btn btn-danger w-100';
         scanButton.disabled = false;
         setTimeout(() => {
-            scanButton.innerHTML = ' 开始扫描';
+            scanButton.textContent = '开始扫描';
             scanButton.className = 'btn btn-primary w-100';
         }, 5000);
     });
@@ -4999,7 +4910,7 @@ function pollScanProgress(taskId, scanButton) {
     let pollCount = 0;
 
     function setBtn(text, kind) {
-        scanButton.innerHTML = text;
+        scanButton.textContent = text;
         scanButton.className = 'btn w-100';
         if (kind === 'ok') scanButton.classList.add('btn-success');
         else if (kind === 'err') scanButton.classList.add('btn-danger');
@@ -5013,7 +4924,6 @@ function pollScanProgress(taskId, scanButton) {
         // 保留结果文字一段时间，之后恢复默认标签
         setTimeout(() => {
             if (!scanButton.disabled) {
-                scanButton.innerHTML = ' 开始扫描';
                 setBtn(' 开始扫描', 'primary');
             }
         }, 5000);
@@ -5204,14 +5114,41 @@ function initFileDragDrop() {
         currentFiles.forEach((file, index) => {
             const fileItem = document.createElement('div');
             fileItem.className = 'file-item';
-            fileItem.innerHTML = `
-                <span class="file-name">${file.name}</span>
-                <span class="file-size">${formatFileSize(file.size)}</span>
-                <div class="file-actions" style="display:inline-block; margin-left:10px;">
-                    <button type="button" class="btn btn-sm btn-outline-secondary me-1" onclick="previewLocalFile(${index})" title="预览文件">️ 预览</button>
-                    <button type="button" class="remove-btn" onclick="removeFileFromList(${index})" title="移除文件">&times;</button>
-                </div>
-            `;
+            const fileName = document.createElement('span');
+            fileName.className = 'file-name';
+            fileName.textContent = file.name;
+
+            const fileSize = document.createElement('span');
+            fileSize.className = 'file-size';
+            fileSize.textContent = formatFileSize(file.size);
+
+            const actions = document.createElement('div');
+            actions.className = 'file-actions';
+            actions.style.cssText = 'display:inline-block; margin-left:10px;';
+
+            const previewButton = document.createElement('button');
+            previewButton.type = 'button';
+            previewButton.className = 'btn btn-sm btn-outline-secondary me-1';
+            previewButton.title = '预览文件';
+            previewButton.textContent = '预览';
+            previewButton.addEventListener('click', function() {
+                previewLocalFile(index);
+            });
+
+            const removeButton = document.createElement('button');
+            removeButton.type = 'button';
+            removeButton.className = 'remove-btn';
+            removeButton.title = '移除文件';
+            removeButton.textContent = '×';
+            removeButton.addEventListener('click', function() {
+                removeFileFromList(index);
+            });
+
+            actions.appendChild(previewButton);
+            actions.appendChild(removeButton);
+            fileItem.appendChild(fileName);
+            fileItem.appendChild(fileSize);
+            fileItem.appendChild(actions);
             selectedFiles.appendChild(fileItem);
         });
     }
@@ -5434,7 +5371,9 @@ function initFileDragDrop() {
 function deleteFile(filename) {
     if (confirm(`确定要从队列中删除文件 "${filename}" 吗？\\n\\n删除后无法恢复，如果需要打印需要重新上传。`)) {
         // 显示删除中状态
-        const deleteButtons = document.querySelectorAll(`button[onclick="deleteFile('${filename}')"]`);
+        const deleteButtons = Array.from(
+            document.querySelectorAll('button[data-queue-file]'))
+            .filter(button => button.getAttribute('data-queue-file') === filename);
         deleteButtons.forEach(btn => {
             btn.disabled = true;
             btn.innerHTML = ' 删除中...';
@@ -5454,7 +5393,7 @@ function deleteFile(filename) {
         .then(data => {
             if (data.success) {
                 // 删除成功，刷新页面或移除表格行
-                const row = document.querySelector(`button[onclick="deleteFile('${filename}')"]`).closest('tr');
+                const row = deleteButtons.length ? deleteButtons[0].closest('tr') : null;
                 if (row) {
                     row.style.backgroundColor = '#f8f9fa';
                     row.style.opacity = '0.5';
@@ -5490,16 +5429,21 @@ function deleteFile(filename) {
 function showAlert(type, message) {
     // 创建提示框
     const alertDiv = document.createElement('div');
-    alertDiv.className = `alert alert-${type} alert-dismissible fade show`;
+    alertDiv.className = `alert alert-${type} toast-alert`;
     alertDiv.style.position = 'fixed';
-    alertDiv.style.top = '20px';
-    alertDiv.style.right = '20px';
+    alertDiv.style.top = '12px';
+    alertDiv.style.right = '12px';
     alertDiv.style.zIndex = '9999';
-    alertDiv.style.minWidth = '300px';
-    alertDiv.innerHTML = `
-        ${message}
-        <button type="button" class="btn-close" onclick="this.parentElement.remove()" aria-label="Close"></button>
-    `;
+    alertDiv.style.maxWidth = 'calc(100vw - 24px)';
+    alertDiv.style.whiteSpace = 'pre-wrap';
+    alertDiv.appendChild(document.createTextNode(String(message)));
+    const closeButton = document.createElement('button');
+    closeButton.type = 'button';
+    closeButton.className = 'btn-close';
+    closeButton.setAttribute('aria-label', 'Close');
+    closeButton.textContent = '×';
+    closeButton.addEventListener('click', () => alertDiv.remove());
+    alertDiv.appendChild(closeButton);
     
     document.body.appendChild(alertDiv);
     
@@ -5618,7 +5562,7 @@ function refreshScannedFiles() {
                 document.getElementById('scannedFilesList').innerHTML = 
                     `<div class="text-center text-danger py-4">
                         <i class="bi bi-exclamation-circle" style="font-size: 2em;"></i>
-                        <p class="mt-2">获取扫描文件失败: ${data.error}</p>
+                        <p class="mt-2">获取扫描文件失败: ${escapeHtml(data.error || '未知错误')}</p>
                     </div>`;
             }
         })
@@ -5627,7 +5571,7 @@ function refreshScannedFiles() {
             document.getElementById('scannedFilesList').innerHTML = 
                 `<div class="text-center text-danger py-4">
                     <i class="bi bi-wifi-off" style="font-size: 2em;"></i>
-                    <p class="mt-2">网络错误: ${error.message}</p>
+                    <p class="mt-2">网络错误: ${escapeHtml(error.message || error)}</p>
                 </div>`;
         })
         .finally(() => {
@@ -5653,7 +5597,7 @@ function displayScannedFiles(files) {
     }
 
     // 按 batch 字段分组，保持文件列表中的顺序
-    const groups = {};
+    const groups = Object.create(null);
     files.forEach(f => {
         const key = f.batch || '其它';
         if (!groups[key]) groups[key] = [];
@@ -5668,13 +5612,14 @@ function displayScannedFiles(files) {
         html += `
             <div class="card mb-3">
                 <div class="card-header d-flex justify-content-between align-items-center flex-wrap">
-                    <span><i class="bi bi-folder2-open"></i> <strong>${batch}</strong>
+                    <span><i class="bi bi-folder2-open"></i> <strong>${escapeHtml(batch)}</strong>
                         <span class="badge bg-secondary ms-2">${items.length} 张</span></span>
                     <div class="btn-group btn-group-sm">
                         <button type="button" class="btn btn-outline-secondary" onclick="toggleBatchFiles('${gid}')">全选/取消</button>
-                        <button type="button" class="btn btn-success" onclick="downloadBatchFiles('${escapeAttr(batch)}')">下载本批 (ZIP)</button>
+                        <button type="button" class="btn btn-success" data-batch-download="${escapeAttr(batch)}">下载本批 (ZIP)</button>
                     </div>
                 </div>
+                <div class="mobile-scroll-hint">手机上可左右滑动查看完整文件信息</div>
                 <div class="table-responsive">
                     <table class="table table-hover mb-0">
                         <thead class="table-light">
@@ -5685,21 +5630,23 @@ function displayScannedFiles(files) {
         items.forEach(file => {
             const typeIcon = getFileTypeIcon(file.type, file.extension);
             const canPreview = file.type === 'image';
-            const fn = escapeAttr(file.filename);
+            const fn = escapeHtml(file.filename);
+            const fnAttr = escapeAttr(file.filename);
+            const extension = escapeHtml(file.extension).toUpperCase();
             html += `
                 <tr>
                     <td><input type="checkbox" class="scan-file-checkbox ${gid}" value="${fn}" data-batch="${escapeAttr(batch)}" aria-label="选择 ${fn}"></td>
                     <td>${typeIcon} ${canPreview ?
-                        `<a href="#" onclick="previewScannedFile('${fn}')" class="text-decoration-none">${fn}</a>` : fn}</td>
-                    <td><span class="badge bg-secondary">${file.extension.toUpperCase()}</span></td>
-                    <td class="text-muted">${file.size_str}</td>
-                    <td class="text-muted">${file.created}</td>
+                        `<a href="#" data-file-action="preview" data-filename="${fnAttr}" class="text-decoration-none">${fn}</a>` : fn}</td>
+                    <td><span class="badge bg-secondary">${extension}</span></td>
+                    <td class="text-muted">${escapeHtml(file.size_str)}</td>
+                    <td class="text-muted">${escapeHtml(file.created)}</td>
                     <td>
                         <div class="btn-group btn-group-sm">
-                            ${canPreview ? `<button class="btn btn-outline-info" onclick="previewScannedFile('${fn}')">预览</button>` : ''}
-                            <button class="btn btn-outline-success" onclick="downloadScannedFile('${fn}')">下载</button>
-                            <button class="btn btn-outline-primary" onclick="printScannedFile('${fn}')">打印</button>
-                            <button class="btn btn-outline-danger" onclick="deleteScannedFile('${fn}')">删除</button>
+                            ${canPreview ? `<button class="btn btn-outline-info" data-file-action="preview" data-filename="${fnAttr}">预览</button>` : ''}
+                            <button class="btn btn-outline-success" data-file-action="download" data-filename="${fnAttr}">下载</button>
+                            <button class="btn btn-outline-primary" data-file-action="print" data-filename="${fnAttr}">打印</button>
+                            <button class="btn btn-outline-danger" data-file-action="delete" data-filename="${fnAttr}">删除</button>
                         </div>
                     </td>
                 </tr>
@@ -5716,11 +5663,36 @@ function displayScannedFiles(files) {
         </div>
     `;
     filesList.innerHTML = html;
+    filesList.querySelectorAll('[data-batch-download]').forEach(button => {
+        button.addEventListener('click', function() {
+            downloadBatchFiles(this.getAttribute('data-batch-download'));
+        });
+    });
+    filesList.querySelectorAll('[data-file-action]').forEach(button => {
+        button.addEventListener('click', function(event) {
+            if (this.tagName === 'A') event.preventDefault();
+            const filename = this.getAttribute('data-filename');
+            const action = this.getAttribute('data-file-action');
+            if (action === 'preview') previewScannedFile(filename);
+            else if (action === 'download') downloadScannedFile(filename);
+            else if (action === 'print') printScannedFile(filename);
+            else if (action === 'delete') deleteScannedFile(filename);
+        });
+    });
 }
 
-// HTML属性转义（不含正则字面量，避免Python字符串反斜杠问题）
+// Escape untrusted file names and status text before inserting them into HTML.
+function escapeHtml(s) {
+    return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 function escapeAttr(s) {
-    return String(s == null ? '' : s).split('&').join('&amp;').split('"').join('&quot;').split('<').join('&lt;').split('>').join('&gt;');
+    return escapeHtml(s);
 }
 
 // 全选/取消某个批次
@@ -5770,27 +5742,28 @@ function getFileTypeIcon(type, extension) {
 
 // 预览扫描文件
 function previewScannedFile(filename) {
+    const encodedFilename = encodeURIComponent(filename);
     const modal = document.createElement('div');
     modal.className = 'modal fade';
     modal.innerHTML = `
         <div class="modal-dialog modal-lg">
             <div class="modal-content">
                 <div class="modal-header">
-                    <h5 class="modal-title"> 扫描文件预览: ${filename}</h5>
+                    <h5 class="modal-title"> 扫描文件预览: ${escapeHtml(filename)}</h5>
                     <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
                 <div class="modal-body text-center">
-                    <img src="/api/scanned_files/${filename}/preview" 
+                    <img src="/api/scanned_files/${encodedFilename}/preview"
                          class="img-fluid" 
                          style="max-height: 70vh;" 
                          onerror="this.src='data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjAwIiBoZWlnaHQ9IjIwMCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cmVjdCB3aWR0aD0iMTAwJSIgaGVpZ2h0PSIxMDAlIiBmaWxsPSIjZGRkIi8+PHRleHQgeD0iNTAlIiB5PSI1MCUiIGZvbnQtc2l6ZT0iMTIiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGR5PSIuM2VtIj7ml6Dms5XpooTop4g8L3RleHQ+PC9zdmc+'; this.alt='预览失败';"
                          alt="扫描文件预览">
                 </div>
                 <div class="modal-footer">
-                    <button type="button" class="btn btn-success" onclick="downloadScannedFile('${filename}')">
+                    <button type="button" class="btn btn-success" data-file-action="download" data-filename="${escapeAttr(filename)}">
                          下载
                     </button>
-                    <button type="button" class="btn btn-primary" onclick="printScannedFile('${filename}')">
+                    <button type="button" class="btn btn-primary" data-file-action="print" data-filename="${escapeAttr(filename)}">
                         ️ 打印
                     </button>
                     <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
@@ -5800,6 +5773,13 @@ function previewScannedFile(filename) {
     `;
     
     document.body.appendChild(modal);
+    modal.querySelectorAll('[data-file-action]').forEach(button => {
+        button.addEventListener('click', function() {
+            const action = this.getAttribute('data-file-action');
+            if (action === 'download') downloadScannedFile(filename);
+            if (action === 'print') printScannedFile(filename);
+        });
+    });
     const bsModal = new bootstrap.Modal(modal);
     bsModal.show();
     
@@ -5812,7 +5792,7 @@ function previewScannedFile(filename) {
 // 下载扫描文件
 function downloadScannedFile(filename) {
     const link = document.createElement('a');
-    link.href = `/api/scanned_files/${filename}`;
+    link.href = `/api/scanned_files/${encodeURIComponent(filename)}`;
     link.download = filename;
     document.body.appendChild(link);
     link.click();
@@ -5884,7 +5864,7 @@ function printScannedFile(filename) {
     const copies = copiesInput ? parseInt(copiesInput.value) || 1 : 1;
     
     if (confirm(`确定要打印扫描文件 "${filename}" 吗？\\n\\n打印机: ${printer}\\n份数: ${copies}`)) {
-        fetch(`/api/scanned_files/${filename}/print`, {
+        fetch(`/api/scanned_files/${encodeURIComponent(filename)}/print`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json'
@@ -5912,7 +5892,7 @@ function printScannedFile(filename) {
 // 删除扫描文件
 function deleteScannedFile(filename) {
     if (confirm(`确定要删除扫描文件 "${filename}" 吗？\\n\\n删除后无法恢复！`)) {
-        fetch(`/api/scanned_files/${filename}/delete`, {
+        fetch(`/api/scanned_files/${encodeURIComponent(filename)}/delete`, {
             method: 'DELETE'
         })
         .then(response => response.json())
@@ -6200,8 +6180,8 @@ def get_scanned_files():
         
         # 获取所有扫描文件
         for filename in os.listdir(scan_folder):
-            filepath = os.path.join(scan_folder, filename)
-            if os.path.isfile(filepath) and not filename.startswith('.'):
+            filepath = safe_child_path(scan_folder, filename)
+            if filepath and os.path.isfile(filepath) and not filename.startswith('.'):
                 try:
                     # 获取文件信息
                     stat_result = os.stat(filepath)
@@ -6687,7 +6667,7 @@ def convert_file_to_bmp_bytes(filepath, max_width=2480, max_height=3508):
                 return None
 
         # 调整尺寸以适配常见打印分辨率（A4 300dpi 大致 2480x3508）
-        img.thumbnail((max_width, max_height), Image.ANTIALIAS)
+        img.thumbnail((max_width, max_height), PIL_LANCZOS)
 
         bio = io.BytesIO()
         img.save(bio, format='BMP')
@@ -6705,7 +6685,7 @@ def convert_pdf_to_bmp_pages(filepath, dpi=300, max_width=3508, max_height=4961)
         bmp_list = []
         for img in pages:
             img = img.convert('RGB')
-            img.thumbnail((max_width, max_height), Image.ANTIALIAS)
+            img.thumbnail((max_width, max_height), PIL_LANCZOS)
             bio = io.BytesIO()
             img.save(bio, format='BMP')
             bmp_list.append(bio.getvalue())
@@ -9015,7 +8995,9 @@ def delete_file_api():
             return jsonify({'success': False, 'error': '未提供文件名'})
         
         filename = data['filename']
-        filepath = os.path.join(UPLOAD_FOLDER, filename)
+        filepath = safe_child_path(UPLOAD_FOLDER, filename)
+        if filepath is None:
+            return jsonify({'success': False, 'error': '非法文件名'}), 400
         print(f"准备删除文件: {filepath}")
         
         # 检查文件是否存在
@@ -9116,8 +9098,8 @@ def delete_all_files_api():
         # 然后删除所有文件
         for filename in files:
             try:
-                filepath = os.path.join(UPLOAD_FOLDER, filename)
-                if os.path.isfile(filepath):
+                filepath = safe_child_path(UPLOAD_FOLDER, filename)
+                if filepath and os.path.isfile(filepath):
                     os.remove(filepath)
                     deleted_count += 1
             except Exception as e:
@@ -9399,16 +9381,19 @@ def batch_download_scanned_files():
             # 校验文件名合法性，防目录穿越
             safe_names = []
             for name in requested:
-                if not isinstance(name, str) or not name or '/' in name or '\\' in name or '..' in name:
-                    continue
-                if os.path.isfile(os.path.join(scan_folder, name)):
+                file_path = safe_child_path(scan_folder, name)
+                if file_path and os.path.isfile(file_path):
                     safe_names.append(name)
             if not safe_names:
                 return jsonify({'success': False, 'error': '没有可下载的有效文件'}), 400
         else:
             # 未指定文件 -> 打包全部
-            safe_names = [f for f in os.listdir(scan_folder)
-                          if os.path.isfile(os.path.join(scan_folder, f)) and not f.startswith('.')]
+            safe_names = [
+                name for name in os.listdir(scan_folder)
+                if not name.startswith('.')
+                and (safe_child_path(scan_folder, name) is not None)
+                and os.path.isfile(safe_child_path(scan_folder, name))
+            ]
             if not safe_names:
                 return jsonify({'success': False, 'error': '暂无扫描文件'}), 404
 
@@ -9417,7 +9402,10 @@ def batch_download_scanned_files():
         with zipfile.ZipFile(memory_file, 'w', zipfile.ZIP_DEFLATED) as zf:
             for name in safe_names:
                 try:
-                    zf.write(os.path.join(scan_folder, name), arcname=name)
+                    file_path = safe_child_path(scan_folder, name)
+                    if file_path is None:
+                        continue
+                    zf.write(file_path, arcname=name)
                     added.append(name)
                 except (OSError, FileNotFoundError):
                     # 文件可能在 30 分钟自动清理中被删除，跳过
@@ -9433,7 +9421,11 @@ def batch_download_scanned_files():
         resp.headers['Access-Control-Allow-Origin'] = '*'
         resp.headers['X-Files-Count'] = str(len(added))
         # 下载完成后清理本次打包的源文件（ZIP 已在内存中，删除不影响传输）
-        source_paths = [os.path.join(scan_folder, name) for name in added]
+        source_paths = [
+            file_path for name in added
+            for file_path in [safe_child_path(scan_folder, name)]
+            if file_path is not None
+        ]
         return _schedule_delete_after_download(resp, source_paths)
 
     except Exception as e:
@@ -9445,12 +9437,11 @@ def download_scanned_file(filename):
     try:
         scan_folder = path_manager.get_scan_dir()
         
-        # 安全检查：确保文件名不包含路径分隔符
-        if '/' in filename or '\\' in filename or '..' in filename:
+        file_path = safe_child_path(scan_folder, filename)
+        if file_path is None:
             return jsonify({'error': '非法文件名'}), 400
         
         # 检查文件是否存在
-        file_path = os.path.join(scan_folder, filename)
         if not os.path.exists(file_path):
             return jsonify({'error': '文件不存在'}), 404
         
@@ -9475,12 +9466,11 @@ def preview_scanned_file(filename):
     try:
         scan_folder = path_manager.get_scan_dir()
         
-        # 安全检查
-        if '/' in filename or '\\' in filename or '..' in filename:
+        file_path = safe_child_path(scan_folder, filename)
+        if file_path is None:
             return jsonify({'error': '非法文件名'}), 400
         
         # 检查文件是否存在
-        file_path = os.path.join(scan_folder, filename)
         if not os.path.exists(file_path):
             return jsonify({'error': '文件不存在'}), 404
         
@@ -9500,12 +9490,11 @@ def print_scanned_file(filename):
     try:
         scan_folder = path_manager.get_scan_dir()
         
-        # 安全检查
-        if '/' in filename or '\\' in filename or '..' in filename:
-            return jsonify({'success': False, 'error': '非法文件名'})
+        file_path = safe_child_path(scan_folder, filename)
+        if file_path is None:
+            return jsonify({'success': False, 'error': '非法文件名'}), 400
         
         # 检查文件是否存在
-        file_path = os.path.join(scan_folder, filename)
         if not os.path.exists(file_path):
             return jsonify({'success': False, 'error': '文件不存在'})
         
@@ -9553,15 +9542,14 @@ def delete_scanned_file(filename):
     """删除扫描文件"""
     try:
         scan_folder = path_manager.get_scan_dir()
-        
-        # 安全检查
-        if '/' in filename or '\\' in filename or '..' in filename:
-            return jsonify({'success': False, 'error': '非法文件名'})
+
+        file_path = safe_child_path(scan_folder, filename)
+        if file_path is None:
+            return jsonify({'success': False, 'error': '非法文件名'}), 400
         
         # 检查文件是否存在
-        file_path = os.path.join(scan_folder, filename)
-        if not os.path.exists(file_path):
-            return jsonify({'success': False, 'error': '文件不存在'})
+        if not os.path.isfile(file_path):
+            return jsonify({'success': False, 'error': '文件不存在'}), 404
         
         # 删除文件
         os.remove(file_path)
@@ -9608,8 +9596,8 @@ def clear_all_scanned_files():
         # 获取所有扫描文件
         deleted_count = 0
         for filename in os.listdir(scan_folder):
-            file_path = os.path.join(scan_folder, filename)
-            if os.path.isfile(file_path):
+            file_path = safe_child_path(scan_folder, filename)
+            if file_path and os.path.isfile(file_path):
                 try:
                     os.remove(file_path)
                     deleted_count += 1
@@ -9689,15 +9677,7 @@ def clear_print_queue_api():
             DEVICE_STATUS['print_start_time'] = None
             DEVICE_STATUS['print_client'] = ''
             
-            # 强制清理端口占用和重启WIA服务
-            print("[CLEANUP] 强制清理后台占用资源...")
-            try:
-                port = getattr(app, 'current_port', 5000)
-                cleanup_port_and_restart_wia(port)
-            except Exception as e:
-                print(f"[WARN] 端口清理异常（非致命）: {e}")
-            
-            # 自动释放WIA设备，避免与扫描冲突
+            # 重启WIA服务并回收本进程对象，避免结束无关进程。
             print("[INFO] 释放WIA扫描设备以避免冲突...")
             try:
                 force_release_wia_device()
@@ -9728,8 +9708,8 @@ def get_file_list():
     file_list = []
     try:
         for filename in os.listdir(UPLOAD_FOLDER):
-            filepath = os.path.join(UPLOAD_FOLDER, filename)
-            if os.path.isfile(filepath):
+            filepath = safe_child_path(UPLOAD_FOLDER, filename)
+            if filepath and os.path.isfile(filepath):
                 try:
                     # 获取文件信息
                     stat = os.stat(filepath)
@@ -9850,101 +9830,126 @@ def upload_file():
             total_files = 0
             
             for f in uploaded_files:
-                if f and f.filename and allowed_file(f.filename):
-                    total_files += 1
-                    
-                    # 确保文件名唯一，避免覆盖
-                    filename = f.filename
-                    filepath = os.path.join(UPLOAD_FOLDER, filename)
-                    counter = 1
-                    max_attempts = 100
-                    
-                    # 生成唯一文件名
-                    original_filename = filename
-                    while os.path.exists(filepath) and counter <= max_attempts:
+                if not f or not f.filename:
+                    continue
+
+                max_filename_length = min(
+                    220, max_upload_filename_length(UPLOAD_FOLDER))
+                if max_filename_length < 1:
+                    flash(" 上传目录路径过长，无法安全保存文件，请调整程序位置", "danger")
+                    continue
+
+                filename = safe_upload_filename(
+                    f.filename, max_length=max_filename_length)
+                if filename is None:
+                    flash(f" 文件名无效或无法适配 Windows 路径长度，已跳过: {f.filename}", "warning")
+                    continue
+                if not allowed_file(filename):
+                    flash(f" 文件 {f.filename} 的格式不支持，已跳过", "warning")
+                    continue
+
+                total_files += 1
+
+                # 确保文件名唯一，避免覆盖；路径始终限定在上传目录内。
+                original_filename = filename
+                counter = 0
+                max_attempts = 100
+                reserved_file = None
+                while counter <= max_attempts:
+                    if counter:
                         name, ext = os.path.splitext(original_filename)
-                        filename = f"{name}_{counter}{ext}"
-                        filepath = os.path.join(UPLOAD_FOLDER, filename)
-                        counter += 1
-                        
-                    if counter > max_attempts:
-                        flash(f" 文件 {original_filename} 名称冲突，请重命名后再上传！", "danger")
-                        continue
-                    
+                        candidate_name = f"{name}_{counter}{ext}"
+                    else:
+                        candidate_name = original_filename
+                    filepath = safe_child_path(UPLOAD_FOLDER, candidate_name)
+                    if filepath is None:
+                        break
                     try:
-                        # 保存文件到uploads文件夹
-                        f.save(filepath)
+                        reserved_file = open(filepath, 'xb')
+                        filename = candidate_name
+                        break
+                    except FileExistsError:
+                        counter += 1
+                    except OSError as e:
+                        print(f"预留上传文件失败: {e}")
+                        break
+
+                if reserved_file is None:
+                    flash(f" 文件 {original_filename} 名称冲突或路径无效，请重命名后再上传！", "danger")
+                    continue
+                    
+                upload_saved = False
+                try:
+                    # 独占创建文件，避免并发上传覆盖已有文件。
+                    with reserved_file:
+                        f.save(reserved_file)
                         
-                        # 验证文件是否成功保存
-                        if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
-                            flash(f" 文件 {filename} 保存失败，请重试！", "danger")
-                            continue
+                    # 验证文件是否成功保存
+                    if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
+                        try:
+                            os.remove(filepath)
+                        except OSError:
+                            pass
+                        flash(f" 文件 {filename} 保存失败，请重试！", "danger")
+                        continue
+                    upload_saved = True
                             
-                        print(f" 文件已保存: {filepath} (大小: {os.path.getsize(filepath)} 字节)")
+                    print(f" 文件已保存: {filepath} (大小: {os.path.getsize(filepath)} 字节)")
                         
-                        # 根据文件类型选择最佳的静默打印方案
-                        file_ext = os.path.splitext(filepath)[1].lower()
-                        
-                        print(f" 开始打印文件: {filename} -> {printer}")
-                        
-                        # 根据文件类型选择打印方法
-                        success = False
-                        message = "未知错误"
-                        
-                        if file_ext == '.pdf':
-                            # PDF文件使用专门的静默打印方法
-                            print(f" 使用PDF打印方法")
-                            result = print_pdf_silent(filepath, printer, copies)
-                        elif file_ext in ['.jpg', '.jpeg', '.png', '.bmp', '.gif']:
-                            # 图片文件使用专门的静默打印方法
-                            print(f"️ 使用图片打印方法")
-                            result = print_image_silent(filepath, printer, copies)
-                        elif file_ext in ['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx']:
-                            # Office文档使用专门的静默打印方法
-                            print(f" 使用Office打印方法")
-                            result = print_office_silent(filepath, printer, copies)
-                        elif file_ext == '.txt':
-                            # 文本文件使用专门的打印方法
-                            print(f" 使用文本打印方法")
-                            result = print_text_file_simple(filepath, printer, copies)
-                        else:
-                            # 其他文件使用通用静默打印方法
-                            print(f" 使用通用打印方法")
-                            result = print_file_with_settings(filepath, printer, copies, duplex, papersize, quality)
-                        
-                        # 统一处理返回结果
-                        if result and len(result) >= 2:
+                    # 根据文件类型选择最佳的静默打印方案
+                    file_ext = os.path.splitext(filepath)[1].lower()
+
+                    print(f" 开始打印文件: {filename} -> {printer}")
+
+                    if file_ext == '.pdf':
+                        result = print_pdf_silent(filepath, printer, copies)
+                    elif file_ext in ['.jpg', '.jpeg', '.png', '.bmp', '.gif']:
+                        result = print_image_silent(filepath, printer, copies)
+                    elif file_ext in ['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx']:
+                        result = print_office_silent(filepath, printer, copies)
+                    elif file_ext == '.txt':
+                        result = print_text_file_simple(filepath, printer, copies)
+                    else:
+                        result = print_file_with_settings(
+                            filepath, printer, copies, duplex, papersize, quality)
+
+                    if isinstance(result, tuple):
+                        if len(result) >= 2:
                             success, message = result[0], result[1]
-                        elif result and isinstance(result, tuple) and len(result) == 1:
+                        elif len(result) == 1:
                             success, message = result[0], "打印任务已发送"
-                        elif result is True:
-                            success, message = True, "打印任务已发送"
-                        elif result is False:
-                            success, message = False, "打印失败"
                         else:
-                            success, message = False, f"未知错误: {result}"
+                            success, message = False, "打印方法未返回结果"
+                    elif result is True:
+                        success, message = True, "打印任务已发送"
+                    elif result is False:
+                        success, message = False, "打印失败"
+                    else:
+                        success, message = False, f"未知错误: {result}"
+
+                    if success:
+                        success_count += 1
+                        print(f" 打印成功: {filename} -> {message}")
+                        flash(f" {filename} {message}", "success")
+                        log_print(filename, printer, copies, duplex, papersize, quality, client_info)
+                    else:
+                        print(f" 打印失败: {filename} -> {message}")
+                        flash(f" {filename} 打印失败: {message}", "danger")
+                        log_print(f"{filename} 失败: {message}", printer, copies, duplex, papersize, quality, client_info)
+
+                except Exception as e:
+                    if not upload_saved:
+                        try:
+                            os.remove(filepath)
+                        except OSError:
+                            pass
+                    print(f"️ 打印异常: {filename} -> {str(e)}")
+                    error_msg = f"打印异常: {str(e)}"
+                    flash(f"️ {filename} {error_msg}", "danger")
+                    log_print(f"{filename} {error_msg}", printer, copies, duplex, papersize, quality, client_info)
+                    import traceback
+                    traceback.print_exc()
                         
-                        # 记录结果
-                        if success:
-                            success_count += 1
-                            print(f" 打印成功: {filename} -> {message}")
-                            flash(f" {filename} {message}", "success")
-                            log_print(filename, printer, copies, duplex, papersize, quality, client_info)
-                        else:
-                            print(f" 打印失败: {filename} -> {message}")
-                            flash(f" {filename} 打印失败: {message}", "danger")
-                            log_print(f"{filename} 失败: {message}", printer, copies, duplex, papersize, quality, client_info)
-                            
-                    except Exception as e:
-                        print(f"️ 打印异常: {filename} -> {str(e)}")
-                        error_msg = f"打印异常: {str(e)}"
-                        flash(f"️ {filename} {error_msg}", "danger")
-                        log_print(f"{filename} {error_msg}", printer, copies, duplex, papersize, quality, client_info)
-                        import traceback
-                        traceback.print_exc()
-                        
-                elif f and f.filename:
-                    flash(f"️ 文件 {f.filename} 的格式不支持，已跳过", "warning")
             
             # 显示最终统计
             if total_files > 0:
@@ -9983,110 +9988,177 @@ def upload_file():
                                 env_status=env_status, current_port=current_port,
                                 port_from_config=port_from_config)
  
+def _port_settings_page(message='', is_error=False):
+    """Render the loopback-only port settings form."""
+    message_html = ''
+    if message:
+        style = 'color:#b42318;background:#fef3f2' if is_error \
+            else 'color:#176b45;background:#ecfdf3'
+        message_html = '<p style="padding:12px;border-radius:10px;{}">{}</p>'.format(
+            style, html.escape(message))
+    page = '''<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>服务端口设置</title>
+<style>
+*{box-sizing:border-box}body{margin:0;padding:24px;background:#f1f5fb;color:#172033;
+font:16px/1.6 "Segoe UI",Arial,sans-serif}
+main{max-width:520px;margin:8vh auto;padding:28px;background:#fff;border:1px solid #e5eaf2;
+border-radius:16px;box-shadow:0 14px 42px #17203314}
+h1{font-size:1.4rem;margin-top:0}label{display:block;font-weight:600;margin:20px 0 8px}
+input{width:100%;padding:12px;border:1px solid #cbd5e1;border-radius:9px;font-size:1rem}
+button{margin-top:16px;padding:12px 18px;border:0;border-radius:9px;background:#2563eb;
+color:#fff;font-size:1rem;cursor:pointer}small{display:block;color:#64748b;margin-top:14px}
+@media(max-width:600px){body{padding:12px}main{margin:5vh auto;padding:20px}}
+</style></head><body><main>
+<h1>服务端口设置</h1>
+<p>当前运行端口：__CURRENT_PORT__；已保存端口：__CONFIG_PORT__。</p>
+__MESSAGE__
+<form method="post" action="/settings/port">
+<input type="hidden" name="token" value="__TOKEN__">
+<label for="port">新端口（1024–65535）</label>
+<input id="port" name="port" type="number" min="1024" max="65535"
+       value="__CONFIG_PORT__" required>
+<button type="submit">保存端口</button>
+</form>
+<small>此页面只允许本机打开。保存后请退出并重新启动程序，新端口才会生效。</small>
+</main></body></html>'''
+    return (page
+            .replace('__CURRENT_PORT__', str(getattr(app, 'current_port', 5000)))
+            .replace('__CONFIG_PORT__', str(get_config_port()))
+            .replace('__TOKEN__', PORT_SETTINGS_TOKEN)
+            .replace('__MESSAGE__', message_html))
+
+
+@app.route('/settings/port', methods=['GET', 'POST'])
+def port_settings():
+    """Loopback-only port settings; never expose configuration writes to LAN."""
+    host = request.host.lower()
+    local_host = (
+        host in ('127.0.0.1', 'localhost')
+        or host.startswith('127.0.0.1:')
+        or host.startswith('localhost:')
+    )
+    if request.remote_addr not in ('127.0.0.1', '::1') or not local_host:
+        return '此设置仅允许本机访问', 403
+
+    if request.method == 'GET':
+        return _port_settings_page()
+
+    submitted_token = request.form.get('token', '')
+    if not hmac.compare_digest(submitted_token, PORT_SETTINGS_TOKEN):
+        return _port_settings_page('设置页面已过期，请从托盘菜单重新打开。', True), 403
+
+    try:
+        new_port = int(request.form.get('port', ''))
+    except (TypeError, ValueError):
+        return _port_settings_page('请输入有效的端口号。', True), 400
+
+    if not 1024 <= new_port <= 65535:
+        return _port_settings_page('端口范围必须是 1024–65535。', True), 400
+
+    current_port = getattr(app, 'current_port', 5000)
+    if new_port != current_port:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            # The service listens on 0.0.0.0, so reserve/check the wildcard address.
+            sock.bind(('0.0.0.0', new_port))
+        except OSError:
+            return _port_settings_page('该端口已被占用，请选择其他端口。', True), 409
+        finally:
+            sock.close()
+
+    if not save_port_config(new_port):
+        return _port_settings_page('配置保存失败，请检查程序目录的写入权限。', True), 500
+    return _port_settings_page(
+        '已保存端口 {}。退出并重新启动程序后生效。'.format(new_port))
+
+
 @app.route('/preview/<filename>')
 def preview_file(filename):
-    fpath = os.path.join(UPLOAD_FOLDER, filename)
-    if not os.path.exists(fpath):
-        return f'<div class="container mt-4"><div class="alert alert-danger"><h4>文件未找到</h4><p>文件 "{filename}" 不存在或已被删除！</p><p><a href="/" class="btn btn-primary">返回首页</a></p></div></div>', 404
-    
+    fpath = safe_child_path(UPLOAD_FOLDER, filename)
+    if fpath is None:
+        return '非法文件名', 400
+    if not os.path.isfile(fpath):
+        return '文件不存在', 404
+
+    escaped_filename = html.escape(filename)
+    download_url = '/uploads/' + urllib.parse.quote(filename, safe='')
     try:
         ext = filename.rsplit('.', 1)[1].lower() if '.' in filename else ''
-        
+
         if ext in {'jpg', 'jpeg', 'png'}:
             return send_from_directory(UPLOAD_FOLDER, filename, mimetype=f'image/{ext}')
-        elif ext == 'pdf':
+        if ext == 'pdf':
             return send_from_directory(UPLOAD_FOLDER, filename, mimetype='application/pdf')
-        elif ext == 'txt':
+
+        page_start = '''<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>文件预览</title>
+<style>
+body{margin:0;padding:24px;background:#f3f6fb;color:#172033;
+font:16px/1.6 "Segoe UI",Arial,sans-serif}
+main{max-width:900px;margin:0 auto;background:#fff;padding:24px;
+border:1px solid #e4e9f2;border-radius:16px;box-shadow:0 12px 36px #17203312}
+h1{font-size:1.25rem;overflow-wrap:anywhere}
+a{color:#2563eb}pre{white-space:pre-wrap;overflow-wrap:anywhere;
+font:14px/1.65 Consolas,monospace}
+@media(max-width:600px){body{padding:12px}main{padding:16px;border-radius:12px}}
+</style></head><body><main>'''
+        page_end = '</main></body></html>'
+
+        if ext == 'txt':
             try:
                 with open(fpath, 'r', encoding='utf-8') as f:
                     content = f.read()
-                return f'''
-                <div class="container mt-4">
-                    <div class="d-flex justify-content-between align-items-center mb-3">
-                        <h4>文件预览: {filename}</h4>
-                        <a href="/" class="btn btn-secondary">返回首页</a>
-                    </div>
-                    <div class="card">
-                        <div class="card-body">
-                            <pre style="white-space: pre-wrap; font-family: monospace;">{content}</pre>
-                        </div>
-                    </div>
-                </div>
-                '''
             except UnicodeDecodeError:
                 try:
                     with open(fpath, 'r', encoding='gbk') as f:
                         content = f.read()
-                    return f'''
-                    <div class="container mt-4">
-                        <div class="d-flex justify-content-between align-items-center mb-3">
-                            <h4>文件预览: {filename}</h4>
-                            <a href="/" class="btn btn-secondary">返回首页</a>
-                        </div>
-                        <div class="card">
-                            <div class="card-body">
-                                <pre style="white-space: pre-wrap; font-family: monospace;">{content}</pre>
-                            </div>
-                        </div>
-                    </div>
-                    '''
-                except Exception as e:
-                    return f'''
-                    <div class="container mt-4">
-                        <div class="alert alert-warning">
-                            <h4>无法预览文件</h4>
-                            <p>文件 "{filename}" 无法以文本格式预览，编码错误: {str(e)}</p>
-                            <p><a href="/" class="btn btn-primary">返回首页</a></p>
-                        </div>
-                    </div>
-                    '''
+                except Exception:
+                    content = '此文本文件无法以 UTF-8 或 GBK 编码读取。'
+            return (
+                page_start
+                + '<h1>文件预览：{}</h1><p><a href="/">返回首页</a></p><pre>{}</pre>'
+                .format(escaped_filename, html.escape(content))
+                + page_end
+            )
+
+        file_size = os.path.getsize(fpath)
+        if file_size < 1024:
+            size_str = '{} B'.format(file_size)
+        elif file_size < 1024 * 1024:
+            size_str = '{:.1f} KB'.format(file_size / 1024.0)
         else:
-            # 对于其他文件类型，提供下载链接和基本信息
-            file_size = os.path.getsize(fpath)
-            if file_size < 1024:
-                size_str = f"{file_size} B"
-            elif file_size < 1024 * 1024:
-                size_str = f"{file_size / 1024:.1f} KB"
-            else:
-                size_str = f"{file_size / (1024 * 1024):.1f} MB"
-            
-            return f'''
-            <div class="container mt-4">
-                <div class="d-flex justify-content-between align-items-center mb-3">
-                    <h4>文件信息: {filename}</h4>
-                    <a href="/" class="btn btn-secondary">返回首页</a>
-                </div>
-                <div class="card">
-                    <div class="card-body">
-                        <h5 class="card-title"> {filename}</h5>
-                        <p class="card-text">
-                            <strong>文件类型:</strong> {ext.upper() if ext else 'Unknown'}<br>
-                            <strong>文件大小:</strong> {size_str}<br>
-                            <strong>说明:</strong> 此文件类型不支持在线预览
-                        </p>
-                        <div class="btn-group">
-                            <a href="/uploads/{filename}" class="btn btn-primary" download>下载文件</a>
-                            <button onclick="history.back()" class="btn btn-outline-secondary">返回</button>
-                        </div>
-                    </div>
-                </div>
-            </div>
-            '''
+            size_str = '{:.1f} MB'.format(file_size / (1024.0 * 1024))
+        file_type = html.escape(ext.upper() if ext else 'Unknown')
+        return (
+            page_start
+            + '<h1>文件信息：{}</h1><p>类型：{}<br>大小：{}</p>'
+              '<p>此文件类型不支持在线预览。</p>'
+              '<p><a href="{}" download>下载文件</a>　<a href="/">返回首页</a></p>'
+            .format(escaped_filename, file_type, size_str, download_url)
+            + page_end
+        )
     except Exception as e:
-        return f'''
-        <div class="container mt-4">
-            <div class="alert alert-danger">
-                <h4>预览错误</h4>
-                <p>预览文件 "{filename}" 时发生错误: {str(e)}</p>
-                <p><a href="/" class="btn btn-primary">返回首页</a></p>
-            </div>
-        </div>
-        ''', 500
+        safe_error = html.escape(str(e))
+        return (
+            page_start
+            + '<h1>预览错误</h1><p>{}</p><p><a href="/">返回首页</a></p>'
+            .format(safe_error)
+            + page_end
+        ), 500
 
 # 添加直接下载路由
 @app.route('/uploads/<filename>')
 def download_file(filename):
     """提供文件下载"""
+    file_path = safe_child_path(UPLOAD_FOLDER, filename)
+    if file_path is None:
+        return '非法文件名', 400
+    if not os.path.isfile(file_path):
+        return '文件不存在', 404
     return send_from_directory(UPLOAD_FOLDER, filename, as_attachment=True)
  
  
@@ -10443,67 +10515,37 @@ def on_toggle_autostart(icon, item):
     icon.menu = build_menu(icon)
 
 
-# ===== Tkinter MessageBox 包装函数 - 修复无法关闭问题 =====
+# ===== Windows 原生消息框，避免在托盘回调内创建 Tk 窗口 =====
 def show_message_box(msg_type, title, message):
-    """
-    显示消息框 - 正确处理 Tkinter 窗口生命周期
-    
-    Args:
-        msg_type: 'info', 'error', 'warning', 'yesno', 'okcancel'
-        title: 对话框标题
-        message: 消息内容
-    
-    Returns:
-        对于 yesno：True/False
-        对于 okcancel：True/False
-        其他类型：None
-    """
-    import tkinter as tk
-    from tkinter import messagebox
-    
+    """Show a native Windows message box without creating a Tk event loop."""
     try:
-        # 创建一个不可见的根窗口
-        root = tk.Tk()
-        root.withdraw()
-        # 设置窗口在最前面
-        root.attributes('-topmost', True)
-        # 更新窗口以确保其在屏幕上注册
-        root.update()
-        
-        result = None
-        
-        try:
-            if msg_type == 'info':
-                messagebox.showinfo(title, message, parent=root)
-                result = None
-            elif msg_type == 'error':
-                messagebox.showerror(title, message, parent=root)
-                result = None
-            elif msg_type == 'warning':
-                messagebox.showwarning(title, message, parent=root)
-                result = None
-            elif msg_type == 'yesno':
-                result = messagebox.askyesno(title, message, parent=root)
-            elif msg_type == 'okcancel':
-                result = messagebox.askokcancel(title, message, parent=root)
-            else:
-                messagebox.showinfo(title, message, parent=root)
-                result = None
-        finally:
-            # 确保窗口被正确销毁
-            try:
-                root.destroy()
-            except:
-                pass
-        
-        return result
-    
-    except Exception as e:
-        # 如果 Tkinter 显示失败，降级为 console 输出
-        print(f"[{title}] {message}")
+        buttons = {
+            'yesno': 0x00000004,
+            'okcancel': 0x00000001,
+            'yesnocancel': 0x00000003,
+        }.get(msg_type, 0)
+        icons = {
+            'error': 0x00000010,
+            'warning': 0x00000030,
+            'info': 0x00000040,
+        }
+        flags = buttons | icons.get(msg_type, 0x00000040) | 0x00040000 | 0x00010000
+        result = ctypes.windll.user32.MessageBoxW(
+            None, str(message), str(title), flags)
         if msg_type == 'yesno':
-            return False
+            return result == 6  # IDYES
+        if msg_type == 'okcancel':
+            return result == 1  # IDOK
+        if msg_type == 'yesnocancel':
+            if result == 6:
+                return True
+            if result == 7:
+                return False
+            return None
         return None
+    except Exception:
+        print("[{}] {}".format(title, message))
+        return False if msg_type == 'yesno' else None
 
 
 def on_show_ip_config(icon, item):
@@ -10515,80 +10557,41 @@ def on_show_ip_config(icon, item):
     webbrowser.open(url)
 
 def on_set_current_ip_static(icon, item):
-    """将当前IP设置为静态IP"""
+    """Open Windows adapter settings instead of guessing network parameters."""
     try:
-        current_ip = get_local_ip()
-        
-        if current_ip == '127.0.0.1':
-            show_message_box("error", "无效IP", "当前IP为本地回环地址，无法设置为静态IP")
-            return
-        
-        # 确认设置
-        result = show_message_box(
-            "yesno",
-            "设置当前IP为静态", 
-            f"确认将当前IP设置为静态IP吗？\n\n"
-            f"当前IP: {current_ip}\n"
-            f"子网掩码: 255.255.255.0\n"
-            f"网关: {'.'.join(current_ip.split('.')[:-1])}.1\n\n"
-            f"️ 这将固定当前IP地址"
-        )
-        
-        if result:
-            success, message = set_static_ip(current_ip)
-            
-            if success:
-                # 不立即刷新托盘菜单，避免显示127.0.0.1
-                show_message_box("info", "设置成功", f"已将当前IP设置为静态IP\n\n静态IP: {current_ip}\n\n注意：托盘菜单中的IP地址可能需要几秒钟才会更新")
-                
-                # 延迟刷新托盘菜单
-                import threading
-                def delayed_refresh():
-                    import time
-                    time.sleep(5)  # 等待5秒让IP完全生效
-                    try:
-                        icon.menu = build_menu(icon)
-                    except:
-                        pass
-                
-                threading.Thread(target=delayed_refresh, daemon=True).start()
-            else:
-                show_message_box("error", "设置失败", f"设置失败: {message}")
-        
+        control_path = os.path.join(
+            os.environ.get('WINDIR', r'C:\Windows'), 'System32', 'control.exe')
+        subprocess.Popen([control_path, 'ncpa.cpl'])
+        show_message_box(
+            "info",
+            "网络适配器设置",
+            "已打开 Windows 网络连接。\n\n"
+            "请选中正在使用的网卡，打开“属性”并设置 IPv4。"
+            "网关和子网掩码请使用公司网络提供的实际参数；"
+            "程序不会猜测参数或自动修改网卡，以免造成断网。")
     except Exception as e:
-        show_message_box("error", "错误", f"设置静态IP时发生错误: {str(e)}")
+        show_message_box("error", "无法打开网络设置", str(e))
 
 
 
 
 
 def on_enable_dhcp(icon, item):
-    """启用DHCP"""
+    """Open adapter settings so DHCP can be enabled on the intended adapter."""
     try:
-        success, message = set_dhcp()
-        
-        if success:
-            show_message_box("info", "DHCP设置成功", f"{message}\n\n注意：新IP地址可能需要几秒钟才会在托盘菜单中显示")
-            
-            # 延迟刷新托盘菜单，等待DHCP获取新IP
-            import threading
-            def delayed_refresh():
-                import time
-                time.sleep(8)  # DHCP需要更多时间
-                try:
-                    icon.menu = build_menu(icon)
-                except:
-                    pass
-            
-            threading.Thread(target=delayed_refresh, daemon=True).start()
-        else:
-            show_message_box("error", "DHCP设置失败", message)
-    
+        control_path = os.path.join(
+            os.environ.get('WINDIR', r'C:\Windows'), 'System32', 'control.exe')
+        subprocess.Popen([control_path, 'ncpa.cpl'])
+        show_message_box(
+            "info",
+            "网络适配器设置",
+            "已打开 Windows 网络连接。\n\n"
+            "请选中要配置的网卡，打开 IPv4 属性并选择自动获取 IP 地址。")
     except Exception as e:
-        show_message_box("error", "错误", f"启用DHCP时发生错误: {str(e)}")
+        show_message_box("error", "无法打开网络设置", str(e))
 
 def on_open_github(icon, item):
-    """打开GitHub仓库页面"""
+    """打开上游 GitHub 项目页面"""
     import webbrowser
     webbrowser.open("https://github.com/YXuuan/lan-printing_fork")
 
@@ -10646,113 +10649,25 @@ def on_reset_config(icon, item):
         pass
 
 def on_change_port(icon, item):
-    """更改服务端口"""
-    import tkinter as tk
-    from tkinter import simpledialog
-    
+    """Open a loopback-only page for changing the service port."""
     try:
-        # 创建隐藏窗口作为对话框的父窗口
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes('-topmost', True)
-        root.update()
-        
-        # 获取当前端口
-        current_port = getattr(app, 'current_port', 5000)
-        
-        # 弹出输入对话框
-        try:
-            new_port = simpledialog.askinteger(
-                "更改端口",
-                f"当前端口: {current_port}\n请输入新的端口号 (1024-65535):",
-                minvalue=1024,
-                maxvalue=65535,
-                initialvalue=current_port,
-                parent=root
-            )
-        finally:
-            try:
-                root.destroy()
-            except:
-                pass
-        
-        if new_port and new_port != current_port:
-            # 验证端口是否被占用
-            import socket
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                sock.bind(('localhost', new_port))
-                sock.close()
-                
-                # 端口可用，提示用户重启服务
-                result = show_message_box(
-                    "yesno",
-                    "端口更改确认",
-                    f"将端口从 {current_port} 更改为 {new_port}\n\n"
-                    f"️ 注意：更改端口后需要手动重新运行程序才能生效\n"
-                    f"程序将在保存配置后自动退出\n\n"
-                    f"是否继续更改端口？"
-                )
-                
-                if result:
-                    # 保存新端口到配置文件
-                    if save_port_config(new_port):
-                        show_message_box(
-                            "info",
-                            "端口更改成功", 
-                            f"端口已更改为: {new_port}\n"
-                            f"新的访问地址: http://{get_local_ip()}:{new_port}\n"
-                            f"配置已保存！\n\n"
-                            f"️ 请手动重新运行程序以应用新端口设置"
-                        )
-                    else:
-                        show_message_box(
-                            "warning",
-                            "端口更改", 
-                            f"端口已更改为: {new_port}，但配置保存失败\n"
-                            f"下次启动可能恢复默认端口\n\n"
-                            f"️ 请手动重新运行程序以应用新端口设置"
-                        )
-                    
-                    # 停止托盘图标，退出程序
-                    icon.stop()
-                    
-            except socket.error:
-                show_message_box("error", "端口错误", f"端口 {new_port} 已被占用，请选择其他端口")
-                try:
-                    sock.close()
-                except:
-                    pass
-        
+        import webbrowser
+        port = getattr(app, 'current_port', 5000)
+        webbrowser.open(
+            'http://127.0.0.1:{}/settings/port'.format(port), new=2)
     except Exception as e:
-        show_message_box("error", "错误", f"更改端口时发生错误: {str(e)}")
+        show_message_box("error", "无法打开端口设置", str(e))
 
 def on_clean_logs(icon, item):
     """手动清理日志"""
     try:
-        import tkinter as tk
-        from tkinter import messagebox
-        
-        # 创建隐藏窗口
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes('-topmost', True)
-        root.update()
-        
-        try:
-            result = messagebox.askyesnocancel(
-                "清理日志确认",
-                "选择日志清理方式：\n\n"
-                "按大小(Y) - 保留最新1000条\n"
-                "按日期(N) - 删除7天前的记录\n"
-                "取消 - 不清理",
-                parent=root
-            )
-        finally:
-            try:
-                root.destroy()
-            except:
-                pass
+        result = show_message_box(
+            "yesnocancel",
+            "清理日志确认",
+            "选择日志清理方式：\n\n"
+            "是 - 按大小清理，保留最新1000条\n"
+            "否 - 按日期清理，删除7天前的记录\n"
+            "取消 - 不清理")
         
         if result is True:
             # 按大小清理
@@ -10844,19 +10759,12 @@ def on_view_log_info(icon, item):
 • 每天下午3点清理7天前的记录
 • 每天检查一次文件大小"""
             
-            import tkinter as tk
-            from tkinter import messagebox
-            root = tk.Tk()
-            root.withdraw()
-            messagebox.showinfo("日志信息", info)
-            root.destroy()
+            show_message_box("info", "日志信息", info)
         else:
-            import tkinter as tk
-            from tkinter import messagebox
-            root = tk.Tk()
-            root.withdraw()
-            messagebox.showinfo("日志信息", " 当前为正常模式，不产生日志文件。请用 debug 启动脚本运行以记录日志。")
-            root.destroy()
+            show_message_box(
+                "info", "日志信息",
+                "当前为正常模式，不产生日志文件。"
+                "请用 debug 启动脚本运行以记录日志。")
     except Exception as e:
         print(f"查看日志信息失败: {e}")
 
@@ -10883,9 +10791,9 @@ def build_menu(icon):
     # 构建IP状态显示文本
     ip_status = f"当前IP: {ip}"
     if ip_config:
-        if ip_config['dhcp_enabled']:
+        if ip_config.get('dhcp_enabled') is True:
             ip_status += " (DHCP)"
-        else:
+        elif ip_config.get('dhcp_enabled') is False:
             ip_status += " (静态)"
     
     # 检查端口是否来自配置文件
@@ -10900,9 +10808,9 @@ def build_menu(icon):
         pystray.MenuItem(f'服务地址: {ip}:{port}', on_show_ip_config),
         pystray.MenuItem(ip_status, None, enabled=False),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem('网络配置（需要管理员权限）', pystray.Menu(
-            pystray.MenuItem('设置当前IP为静态', on_set_current_ip_static),
-            pystray.MenuItem('启用DHCP', on_enable_dhcp),
+        pystray.MenuItem('网络适配器设置', pystray.Menu(
+            pystray.MenuItem('打开网卡设置（静态IP）', on_set_current_ip_static),
+            pystray.MenuItem('打开网卡设置（DHCP）', on_enable_dhcp),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(port_status, None, enabled=False),
             pystray.MenuItem('更改端口', on_change_port),
@@ -10930,7 +10838,7 @@ def build_menu(icon):
             pystray.MenuItem('状态：' + ('可见' if CONSOLE_VISIBLE else '隐藏'), None, enabled=False),
         )),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem('GitHub仓库', on_open_github),
+        pystray.MenuItem('上游 GitHub 项目', on_open_github),
         pystray.MenuItem('二维码生成插件', on_open_qr_plugin),
         pystray.MenuItem('退出', on_quit)
     )
@@ -11066,28 +10974,9 @@ def setup_tray():
 
 def show_error_dialog(title, message, is_critical=True):
     """显示友好的错误对话框"""
-    try:
-        import tkinter as tk
-        from tkinter import messagebox
-        
-        root = tk.Tk()
-        root.withdraw()  # 隐藏主窗口
-        
-        if is_critical:
-            messagebox.showerror(title, message)
-        else:
-            messagebox.showwarning(title, message)
-        
-        root.destroy()
-        return True
-    except Exception:
-        # 如果tkinter不可用，回退到控制台输出
-        print(f"\n{'='*50}")
-        print(f"错误: {title}")
-        print(f"{'='*50}")
-        print(message)
-        print(f"{'='*50}\n")
-        return False
+    show_message_box(
+        "error" if is_critical else "warning", title, message)
+    return True
 
 def check_admin_privileges():
     """检查是否以管理员模式运行"""
@@ -11339,8 +11228,7 @@ if __name__ == '__main__':
 2. 查找占用进程：
    netstat -ano | findstr :{port}
    
-3. 结束占用进程：
-   taskkill /PID [进程ID] /F
+3. 在任务管理器中确认占用程序后再结束该程序
    
 4. 重启计算机后再试
 

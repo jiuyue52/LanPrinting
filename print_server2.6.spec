@@ -1,8 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
-PyInstaller .spec for print_server2.6 (最全依赖版)
+PyInstaller .spec for print_server2.6.
 
-本 spec 文件已补全所有常用和可能用到的依赖，适配 Win7/Win10/Win11，确保打包后无缺失。
+This EXE + COLLECT configuration creates a directory bundle (onedir), not a
+single-file executable. Poppler binaries are included only when the archive
+has already been extracted to ./poppler/Library/bin.
 """
 
 import os

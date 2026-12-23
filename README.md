@@ -2,7 +2,7 @@
 
 一个运行在 Windows 上的局域网打印 / 扫描 Web 服务，浏览器访问即可打印文件、操作扫描仪。本项目基于 [a937750307/lan-printing](https://github.com/a937750307/lan-printing) 的 `2.6` 分支进行功能增强。
 
-> 本仓库：`https://github.com/YXuuan/lan-printing_fork`
+> 上游仓库：`https://github.com/YXuuan/lan-printing_fork`
 
 ## 功能
 
@@ -36,28 +36,13 @@
 
 9. **默认 JPEG 压缩至约 1~2MB**；默认进入「扫描」页。
 
-## 发布产物（Release）
+## 构建与发布
 
-| 产物 | 说明 |
-|---|---|
-| `lan-printing_32bit.exe` | 32 位单文件 exe（正常模式：隐藏控制台、不落盘任何日志） |
-| `lan-printing_64bit.exe` | 64 位单文件 exe（同上） |
-| `start_debug_32bit.bat` / `start_debug_64bit.bat` | 设置 `LAN_PRINT_DEBUG=1` 后启动对应 exe，进入 debug 模式 |
-| `LanPrint_32bit_offline_20261215.zip` | 32 位便携 Python 3.7.9 + 全部依赖，双击 `启动服务.bat` |
-| `LanPrint_64bit_offline_20261215.zip` | 64 位便携 Python 3.7.9 + 全部依赖 |
+上游 README 曾列出 `lan-printing_32bit.exe`、`lan-printing_64bit.exe` 和离线包，但当前源码没有可见的 GitHub Actions 构建流程，也没有锁定打包依赖的 requirements 文件。因此，无法从仓库确认这些二进制是怎样构建的，也不能据此复现同一产物。
 
-**正常模式与 debug 模式的区别**：两者是同一个 exe，仅启动方式不同，业务功能一致。
+仓库中的 `print_server2.6.spec` 使用 PyInstaller 的 `EXE` 与 `COLLECT`，生成的是目录式程序包，程序名为 `print_server2.6`；它与上游 README 所称的单文件 `lan-printing_64bit.exe` 不一致。配置还只会在 Poppler 已解压到 `poppler/Library/bin` 时打包其文件，而仓库当前保存的是 `poppler.rar`。构建前必须先解决这些差异并验证产物。
 
-| 模式 | 启动方式 | 控制台 | 日志文件 |
-|---|---|---|---|
-| 正常模式 | 直接双击 exe | 5 秒后隐藏 | **不落盘任何日志文件**（包括 `print_log.txt`） |
-| DEBUG 模式 | 双击 `start_debug_XX位.bat` | 保持可见、实时显示日志 | 写入 `debug_log.txt` 与 `print_log.txt`（均位于 exe 同目录） |
-
-> 仅由环境变量 `LAN_PRINT_DEBUG=1` 决定是否为 debug 模式；不再根据 exe 文件名判断。
-
-**debug 会话开始**时会写入一段分隔标记。若程序目录不可写，日志路径退回到脚本/exe 同目录或当前工作目录。
-
-**扫描流程日志**（`[SCAN]` 前缀，仅 debug 模式）：覆盖扫描开始 `SCAN_START`、逐页进度 `PAGE_TRANSFER_START` / `PAGE_SAVED` / `PAGE_ABORTED`、正常无纸结束 `TRANSFER_END`、卡纸或其他异常终止 `TRANSFER_ABNORMAL`（会明确提示"扫描仪内可能仍有纸张未处理完"）、达到页数上限且可能仍有纸 `TRANSFER_LIMIT_REACHED`、错误 `TRANSFER_ERROR` / `SESSION_ERROR`、超时 `TIMEOUT`、状态切换 `STATE_BUSY` / `STATE_IDLE` / `STATE_RESET`。每条含时间戳、页码 `page`、已采页数 `pages_done`、总页数 `pages_total`、送纸器状态 `feeder`（WIA 3087，含 FEED_READY/PAPER_JAM 等标志）、触发原因 `reason` 及上下文。用于排查"扫描中途停止但纸未扫完"等场景；这些日志为只读观测，不改变扫描行为。
+构建 64 位程序需要在 64 位 Python 环境中安装与目标 Python 版本兼容的依赖，再用 PyInstaller 打包。若要支持 Windows 7，必须在 Windows 7 64 位设备上实际启动并验证打印、扫描和 PDF 转换；只在较新的 Windows 构建或测试并不能证明 Win7 可用。本分支目前没有生成或验证新的 exe。
 
 ## 源码运行
 
@@ -74,11 +59,19 @@ set LAN_PRINT_DEBUG=1 && python print_server2.6.py --port=5000
 - `print_server2.6.py`：主程序（Web 服务、WIA 扫描、打印、下载清理、托盘）。
 - `scan_image_utils.py`：扫描后处理（灰底裁剪 / A4 校正 / JPEG 压缩），纯 Pillow 实现；方向调整默认关闭。
 
-## 已验证环境
+Web 页面需要支持 Fetch API 的现代浏览器；IE 11 不支持页面所需的浏览器接口。
+
+## 上游作者记录的验证环境
 
 - Windows 10 32 位 / 64 位
 - 扫描仪：WinMage M3260（WIA 2.0，硬件双面 ADF）
 - Python 3.7.9
+
+## 本分支验证范围
+
+- `tests/test_file_paths.py` 覆盖上传文件名清理、路径穿越、Windows 路径长度预算和目录链接预算；当前修订尚未在可用的 Python 环境中复跑。
+- 当前没有在 Windows 7 实机或连接打印机、扫描仪的环境中验证本分支；Win7 运行结果仍需在目标电脑上确认。
+- 托盘的静态 IP / DHCP 项目会打开 Windows 网卡设置页，由用户按公司网络参数手动设置。程序不会再猜网关或子网掩码，也不会自动修改网卡。
 
 ## 致谢
 
