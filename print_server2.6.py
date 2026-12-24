@@ -2414,6 +2414,7 @@ def get_autostart():
 app = Flask(__name__, static_folder=None)
 app.secret_key = secrets.token_bytes(32)
 PORT_SETTINGS_TOKEN = secrets.token_hex(32)
+LOG_SETTINGS_TOKEN = secrets.token_hex(32)
 
 # 配置静态文件路由 - 用于提供本地 Bootstrap 文件
 @app.route('/static/<path:filename>')
@@ -2483,6 +2484,7 @@ app.config.update(get_flask_config())
 # 使用路径管理器配置文件夹和文件路径
 UPLOAD_FOLDER = path_manager.get_upload_dir()
 LOG_FILE = path_manager.get_log_path()
+LOG_LOCK = threading.Lock()
 path_manager.ensure_data_dirs()
 
 
@@ -2494,7 +2496,7 @@ def log_file_write(line):
     if not VERBOSE_LOG:
         return
     try:
-        with open(LOG_FILE, 'a', encoding='utf-8') as f:
+        with LOG_LOCK, open(LOG_FILE, 'a', encoding='utf-8') as f:
             f.write(line or '')
     except Exception:
         pass
@@ -2944,6 +2946,16 @@ VIRTUAL_PRINTERS = {
     'Virtual PDF Printer', '虚拟PDF打印机', 'Send to Kindle', '发送到WPS高级打印'
 }
 
+def is_physical_printer(printer_name):
+    """保留实体设备的自定义名称，只额外识别 OneNote 的本地化和版本后缀。"""
+    if DEBUG_MODE:
+        return True
+    name = printer_name.strip()
+    return name not in VIRTUAL_PRINTERS and not re.match(
+        r'(?:(?:send\s+to|发送[至到])\s*)?(?:microsoft\s+)?onenote(?=$|[\s(（\[-])',
+        name, re.IGNORECASE)
+
+
 # 打印机缓存管理
 class PrinterCache:
     def __init__(self):
@@ -2980,12 +2992,7 @@ class PrinterCache:
         import win32print, time
         try:
             self.all_printers = [p[2] for p in win32print.EnumPrinters(win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS)]
-            # 调试模式：如果启用，显示所有打印机；否则只显示物理打印机
-            if DEBUG_MODE:
-                self.physical_printers = self.all_printers  # 调试模式：显示所有打印机
-                print(f"[调试模式] 显示所有打印机，包括虚拟打印机: {self.all_printers}")
-            else:
-                self.physical_printers = [p for p in self.all_printers if p not in VIRTUAL_PRINTERS]
+            self.physical_printers = [p for p in self.all_printers if is_physical_printer(p)]
             try:
                 default = win32print.GetDefaultPrinter()
                 self.default_printer = default if default in self.physical_printers else (self.physical_printers[0] if self.physical_printers else None)
@@ -3566,21 +3573,18 @@ HTML = '''
                              刷新
                         </button>
                     </label>
-                    <select name="printer" class="form-select" id="printerSelect" spellcheck="false">
+                    <select name="printer" class="form-select" id="printerSelect" aria-describedby="printerHint" spellcheck="false" {% if not printers %}disabled{% endif %}>
                         {% if printers %}
                             {% for p in printers %}
                                 <option value="{{p}}" {% if p == default_printer %}selected{% endif %}>{{p}}{% if p == default_printer %} (默认){% endif %}</option>
                             {% endfor %}
                         {% else %}
-                            <option value="">未检测到可用打印机</option>
+                            <option value="">未检测到实体打印机</option>
                         {% endif %}
                     </select>
-                    <div class="form-text text-muted">
-                        {% if printers %}
-                            请核对打印机名称，避免发到其他设备。
-                        {% else %}
-                            <span class="text-warning">️ 未检测到物理打印机，请检查打印机连接后点击刷新</span>
-                        {% endif %}
+                    <div id="printerHint" class="form-text text-muted" role="status">
+                        <span id="printerReadyHint" {% if not printers %}hidden{% endif %}>请核对打印机名称，避免发到其他设备。</span>
+                        <span id="printerMissingHint" {% if printers %}hidden{% endif %}>请检查打印机连接和驱动后点击刷新。仍可使用扫描功能。</span>
                     </div>
                 </div>
                 <div class="col-md-6 print-field">
@@ -4051,20 +4055,41 @@ document.addEventListener('DOMContentLoaded', function() {
 });
 
 // 根据所选打印机实时获取并填充分辨率与纸张列表
+let printerInfoRequest = 0;
+let printerInfoPending = false;
 function refreshPrinterInfo() {
     const printerSelect = document.getElementById('printerSelect');
     const paperSelect = document.getElementById('paperSelect');
     const qualitySelect = document.getElementById('qualitySelect');
     if (!printerSelect) return;
     const selectedPrinter = printerSelect.value;
-    if (!selectedPrinter) return;
+    const duplex = document.getElementById('duplexSelect');
+    const printButton = document.getElementById('printButton');
+    const requestId = ++printerInfoRequest;
+    if (!selectedPrinter) {
+        printerInfoPending = false;
+        if (printButton) printButton.disabled = true;
+        duplex.options.length = 1;
+        paperSelect.options.length = qualitySelect.options.length = 0;
+        paperSelect.add(new Option('A4', '9'));
+        qualitySelect.add(new Option('600x600', '600x600'));
+        return;
+    }
 
+    printerInfoPending = true;
+    if (printButton) printButton.disabled = true;
     fetch('/api/printer_info?printer=' + encodeURIComponent(selectedPrinter))
         .then(r => r.json())
         .then(data => {
-            if (!data.success || printerSelect.value !== selectedPrinter) return;
+            if (requestId !== printerInfoRequest || printerSelect.value !== selectedPrinter) return;
+            if (!data.success) {
+                duplex.options.length = 1;
+                if (paperSelect) paperSelect.innerHTML = '<option value="9">A4</option>';
+                if (qualitySelect) qualitySelect.innerHTML = '<option value="600x600">600x600</option>';
+                showAlert('warning', '无法读取打印机能力，已改用单面默认设置');
+                return;
+            }
             const caps = data.capabilities || {};
-            const duplex = document.getElementById('duplexSelect');
             const previous = duplex.value;
             duplex.options.length = 1;
             if (caps.duplex_support) {
@@ -4121,7 +4146,18 @@ function refreshPrinterInfo() {
                 }
             }
         })
-        .catch(() => {});
+        .catch(() => {
+            if (requestId !== printerInfoRequest) return;
+            duplex.options.length = 1;
+            if (paperSelect) paperSelect.innerHTML = '<option value="9">A4</option>';
+            if (qualitySelect) qualitySelect.innerHTML = '<option value="600x600">600x600</option>';
+            showAlert('warning', '暂时无法读取打印机能力，已改用单面默认设置');
+        })
+        .finally(() => {
+            if (requestId !== printerInfoRequest) return;
+            printerInfoPending = false;
+            if (printButton) printButton.disabled = !printerSelect.value;
+        });
 }
 
 
@@ -4193,6 +4229,8 @@ document.addEventListener('DOMContentLoaded', function() {
 function refreshPrinterList() {
     const refreshButton = document.querySelector('button[onclick="refreshPrinterList()"]');
     const printerSelect = document.getElementById('printerSelect');
+    const printButton = document.getElementById('printButton');
+    printButton.disabled = true;
     
     if (refreshButton) {
         refreshButton.disabled = true;
@@ -4204,11 +4242,14 @@ function refreshPrinterList() {
         .then(response => response.json())
         .then(data => {
             if (data.success) {
-                // 清空当前选项
+                const previous = printerSelect.value;
+                const available = data.printers && data.printers.length > 0;
                 printerSelect.innerHTML = '';
-                document.getElementById('printButton').disabled = !data.printers || !data.printers.length;
+                printerSelect.disabled = !available;
+                document.getElementById('printerReadyHint').hidden = !available;
+                document.getElementById('printerMissingHint').hidden = available;
                 
-                if (data.printers && data.printers.length > 0) {
+                if (available) {
                     // 添加新的打印机选项
                     data.printers.forEach(printer => {
                         const option = document.createElement('option');
@@ -4224,30 +4265,23 @@ function refreshPrinterList() {
                         printerSelect.appendChild(option);
                     });
                     
-                    // 显示成功消息
+                    if (data.printers.includes(previous)) printerSelect.value = previous;
                     showAlert('success', data.message);
-
-                    // 刷新当前选中打印机的能力（纸张/分辨率）
-                    refreshPrinterInfo();
                 } else {
-                    // 没有找到打印机
-                    const option = document.createElement('option');
-                    option.value = '';
-                    option.textContent = '未检测到可用打印机';
-                    printerSelect.appendChild(option);
-                    
-                    alert('未检测到可用的物理打印机');
+                    printerSelect.add(new Option('未检测到实体打印机', ''));
                 }
+                refreshPrinterInfo();
             } else {
-                alert('刷新失败: ' + data.error);
+                showAlert('warning', '刷新失败: ' + data.error);
             }
         })
         .catch(error => {
             console.error('刷新打印机列表失败:', error);
-            alert('刷新失败，请检查网络连接');
+            showAlert('warning', '刷新失败，请检查网络连接');
         })
         .finally(() => {
             // 恢复按钮状态
+            printButton.disabled = !printerSelect.value || printerInfoPending;
             if (refreshButton) {
                 refreshButton.disabled = false;
                 refreshButton.innerHTML = ' 刷新';
@@ -5635,28 +5669,6 @@ ALLOWED_EXT = {'pdf', 'jpg', 'jpeg', 'png', 'txt', 'doc', 'docx', 'ppt', 'pptx',
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXT
 
-def is_physical_printer(printer_name):
-    """检查是否为真正的物理打印机
-    
-    调试模式下返回True（允许使用虚拟打印机测试）
-    """
-    # 调试模式：允许所有打印机
-    if DEBUG_MODE:
-        return True
-    
-    if printer_name in VIRTUAL_PRINTERS:
-        return False
-    
-    # 检查打印机名称中是否包含虚拟打印机的关键词
-    virtual_keywords = ['pdf', 'fax', '传真', 'xps', 'onenote', 'virtual', '虚拟', 'send to', 'export', '导出']
-    printer_lower = printer_name.lower()
-    
-    for keyword in virtual_keywords:
-        if keyword in printer_lower:
-            return False
-    
-    return True
- 
 def get_client_ip():
     """获取当前请求客户端IP（支持内网穿透的 X-Forwarded-For）。
 
@@ -6049,23 +6061,8 @@ def validate_duplex_setting(printer_name, duplex_value):
             print(f"️ 打印机 '{printer_name}' 不支持双面打印，将改为单面打印")
             return 1  # 强制改为单面
         
-        # 验证具体的双面模式
-        duplex_modes = caps.get('duplex_modes', [])
-        if duplex_value == 2 and 'long_edge' not in duplex_modes:
-            print(f"️ 打印机不支持长边翻转，尝试使用其他双面模式")
-            if 'short_edge' in duplex_modes:
-                return 3  # 改为短边翻转
-            else:
-                return 1  # 改为单面
-        
-        if duplex_value == 3 and 'short_edge' not in duplex_modes:
-            print(f"️ 打印机不支持短边翻转，尝试使用其他双面模式") 
-            if 'long_edge' in duplex_modes:
-                return 2  # 改为长边翻转
-            else:
-                return 1  # 改为单面
-        
-        return duplex_value  # 设置有效，保持原值
+        # DC_DUPLEX 不区分翻转方向，保留用户请求，由驱动校验。
+        return duplex_value
         
     except Exception as e:
         print(f"验证双面设置时出错: {e}，使用原设置")
@@ -8389,26 +8386,11 @@ def get_printer_capabilities(printer_name):
                 # 检查双面打印支持
                 try:
                     duplex_caps = win32print.DeviceCapabilities(printer_name, port_name, DC_DUPLEX, None)
-                    # 修复：双面打印支持应该检查 > 0，不只是 == 1
-                    # duplex_caps 的含义：
-                    # 0 = 不支持双面打印
-                    # 1 = 支持双面打印 (仅长边翻转)
-                    # 2 = 支持双面打印 (仅短边翻转) 
-                    # 3 = 支持双面打印 (长边和短边都支持)
-                    duplex_support = duplex_caps > 0
-                    duplex_modes = []
-                    if duplex_caps >= 1:
-                        duplex_modes.append("long_edge")  # 长边翻转
-                    if duplex_caps >= 2:
-                        duplex_modes.append("short_edge")  # 短边翻转
-                    
+                    # DC_DUPLEX 只报告支持 (1) 或不支持 (0)，不是翻转方向的位掩码。
+                    duplex_support = duplex_caps == 1
                     print(f"双面打印支持: {duplex_support} (DeviceCapabilities返回: {duplex_caps})")
-                    if duplex_modes:
-                        print(f"支持的双面模式: {', '.join(duplex_modes)}")
                 except Exception as e:
                     print(f"检查双面打印支持失败: {e}")
-                    duplex_support = False
-                    duplex_modes = []
                 
                 # 检查颜色支持
                 try:
@@ -8470,7 +8452,7 @@ def get_printer_capabilities(printer_name):
             
             capabilities = {
                 'duplex_support': duplex_support,
-                'duplex_modes': duplex_modes if 'duplex_modes' in locals() else [],
+                'duplex_modes': ['long_edge', 'short_edge'] if duplex_support else [],
                 'color_support': color_support,
                 'papers': papers,
                 'resolutions': resolutions_list,
@@ -8500,84 +8482,60 @@ def get_printer_capabilities(printer_name):
         }
  
 def get_logs():
-    if not os.path.exists(LOG_FILE):
-        return []
-    with open(LOG_FILE, 'r', encoding='utf-8') as f:
-        return f.readlines()[-50:][::-1]
+    with LOG_LOCK:
+        if not os.path.exists(LOG_FILE):
+            return []
+        with open(LOG_FILE, 'r', encoding='utf-8') as f:
+            return f.readlines()[-50:][::-1]
 
 def clean_old_logs():
     """清理旧的打印日志，保留最近的记录"""
     try:
-        if not os.path.exists(LOG_FILE):
-            return
-            
-        # 检查日志文件大小
-        file_size = os.path.getsize(LOG_FILE)
-        max_size = 5 * 1024 * 1024  # 5MB限制
-        
-        if file_size > max_size:
-            print(f"日志文件过大({file_size/1024/1024:.1f}MB)，开始清理...")
-            
-            # 读取所有日志
-            with open(LOG_FILE, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
-            
-            # 保留最近1000条记录
-            keep_lines = 1000
-            if len(lines) > keep_lines:
-                # 保留最新的记录
-                new_lines = lines[-keep_lines:]
-                
-                # 写回文件
-                with open(LOG_FILE, 'w', encoding='utf-8') as f:
-                    f.writelines(new_lines)
-                
-                removed_count = len(lines) - keep_lines
-                print(f" 日志清理完成，删除了 {removed_count} 条旧记录，保留最新 {keep_lines} 条")
-    
+        removed = clean_print_log('count', automatic=True)
+        if removed:
+            print(f"日志清理完成，删除了 {removed} 条旧记录，保留最新1000条")
     except Exception as e:
         print(f"日志清理失败: {e}")
+
 
 def clean_old_logs_by_date():
     """按日期清理日志，删除7天前的记录"""
     try:
-        if not os.path.exists(LOG_FILE):
-            return
-            
-        from datetime import datetime, timedelta
-        
-        cutoff_date = datetime.now() - timedelta(days=7)  # 7天前
-        
-        # 读取日志并过滤
-        new_lines = []
-        removed_count = 0
-        
-        with open(LOG_FILE, 'r', encoding='utf-8') as f:
-            for line in f:
-                try:
-                    # 尝试解析日志中的时间戳
-                    if line.strip():
-                        # 假设日志格式：2025-10-03 18:42:32 客户端: ...
-                        date_str = line[:19]  # 提取前19个字符的日期时间
-                        log_date = datetime.strptime(date_str, '%Y-%m-%d %H:%M:%S')
-                        
-                        if log_date >= cutoff_date:
-                            new_lines.append(line)
-                        else:
-                            removed_count += 1
-                except:
-                    # 如果解析失败，保留这行（可能是格式异常的日志）
-                    new_lines.append(line)
-        
-        if removed_count > 0:
-            # 写回文件
-            with open(LOG_FILE, 'w', encoding='utf-8') as f:
-                f.writelines(new_lines)
-            
-            print(f"按日期清理日志完成，删除了 {removed_count} 条7天前的记录")
-    
+        removed = clean_print_log('date')
+        if removed:
+            print(f"按日期清理日志完成，删除了 {removed} 条7天前的记录")
     except Exception as e:
         print(f"按日期清理日志失败: {e}")
+
+def clean_print_log(mode, automatic=False):
+    """清理打印日志，手动操作忽略定时任务的 5 MB 门槛。"""
+    from datetime import timedelta
+    with LOG_LOCK:
+        if not os.path.isfile(LOG_FILE):
+            return 0
+        if automatic and mode == 'count' and os.path.getsize(LOG_FILE) <= 5 * 1024 * 1024:
+            return 0
+        with open(LOG_FILE, 'r', encoding='utf-8') as f:
+            lines = f.readlines()
+        if mode == 'count':
+            keep = lines[-1000:]
+        elif mode == 'date':
+            cutoff = datetime.now() - timedelta(days=7)
+            keep = []
+            for line in lines:
+                try:
+                    if datetime.strptime(line[:19], '%Y-%m-%d %H:%M:%S') < cutoff:
+                        continue
+                except ValueError:
+                    pass
+                keep.append(line)
+        else:
+            raise ValueError('未知的日志清理方式')
+        removed = len(lines) - len(keep)
+        if removed:
+            with open(LOG_FILE, 'w', encoding='utf-8') as f:
+                f.writelines(keep)
+        return removed
 
 def periodic_log_cleanup():
     """定期日志清理任务"""
@@ -9564,6 +9522,80 @@ def port_settings():
         '已保存端口 {}。退出并重新启动程序后生效。'.format(new_port))
 
 
+@app.route('/settings/logs', methods=['GET', 'POST'])
+def log_settings():
+    """Loopback-only log view and cleanup so tray actions need no modal dialogs."""
+    host = request.host.lower()
+    local_host = (
+        host in ('127.0.0.1', 'localhost')
+        or host.startswith('127.0.0.1:')
+        or host.startswith('localhost:')
+    )
+    if request.remote_addr not in ('127.0.0.1', '::1') or not local_host:
+        return '此设置仅允许本机访问', 403
+
+    if request.method == 'POST':
+        if not hmac.compare_digest(request.form.get('token', ''), LOG_SETTINGS_TOKEN):
+            return _log_settings_page('页面已过期，请从托盘菜单重新打开。', True), 403
+        mode = request.form.get('mode', '')
+        if mode not in ('count', 'date'):
+            return _log_settings_page('清理方式无效。', True), 400
+        try:
+            removed = clean_print_log(mode)
+            description = ('保留最近1000条' if mode == 'count' else '删除7天前记录')
+            message = f'已{description}；清理了 {removed} 条。' if removed else '没有符合条件的旧记录。'
+            return _log_settings_page(message)
+        except Exception as e:
+            return _log_settings_page(f'清理失败：{e}', True), 500
+
+    return _log_settings_page()
+
+
+def _log_settings_page(message='', is_error=False):
+    """Render a small, self-contained local log-management page."""
+    try:
+        size = os.path.getsize(LOG_FILE) if os.path.isfile(LOG_FILE) else 0
+        size_text = '{:.1f} KB'.format(size / 1024.0)
+    except OSError:
+        size_text = '无法读取'
+    entries = get_logs()
+    rows = ''.join('<li>{}</li>'.format(html.escape(line.rstrip())) for line in entries)
+    if not rows:
+        rows = '<li class="empty">当前没有打印日志。正常模式默认不写入日志；调试模式会记录。</li>'
+    notice = ''
+    if message:
+        color = '#b42318' if is_error else '#176b45'
+        background = '#fef3f2' if is_error else '#ecfdf3'
+        notice = '<p class="notice" style="color:{};background:{}">{}</p>'.format(
+            color, background, html.escape(message))
+    page = '''<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>日志管理</title><style>
+*{box-sizing:border-box}body{margin:0;padding:20px;background:#f1f5fb;color:#172033;
+font:16px/1.6 "Segoe UI",Arial,sans-serif}main{max-width:760px;margin:4vh auto;padding:24px;
+background:#fff;border:1px solid #e5eaf2;border-radius:16px;box-shadow:0 14px 42px #17203314}
+h1{margin:0;font-size:1.4rem}p{color:#526078}.actions{display:flex;flex-wrap:wrap;gap:10px;margin:18px 0}
+button{border:0;border-radius:9px;padding:11px 14px;color:white;background:#2563eb;font:inherit;cursor:pointer}
+button.secondary{background:#475569}.notice{padding:12px;border-radius:10px}ol{padding-left:28px}
+li{overflow-wrap:anywhere;margin:6px 0}.empty{color:#64748b}
+@media(max-width:600px){body{padding:10px}main{margin:2vh auto;padding:17px}.actions form{flex:1}
+button{width:100%}}
+</style></head><body><main><h1>日志管理</h1>
+<p>文件大小：__SIZE__。清理前会询问确认；关闭或取消确认窗口不会执行操作。</p>__NOTICE__
+<div class="actions">
+<form method="post"><input type="hidden" name="token" value="__TOKEN__">
+<input type="hidden" name="mode" value="count">
+<button type="submit" onclick="return confirm('仅保留最新1000条日志，可以继续吗？')">保留最新1000条</button></form>
+<form method="post"><input type="hidden" name="token" value="__TOKEN__">
+<input type="hidden" name="mode" value="date">
+<button class="secondary" type="submit" onclick="return confirm('删除7天前的日志，可以继续吗？')">删除7天前的记录</button></form>
+</div><h2>最近记录</h2><ol>__ROWS__</ol></main></body></html>'''
+    return (page.replace('__SIZE__', html.escape(size_text))
+            .replace('__NOTICE__', notice)
+            .replace('__TOKEN__', LOG_SETTINGS_TOKEN)
+            .replace('__ROWS__', rows))
+
+
 @app.route('/preview/<filename>')
 def preview_file(filename):
     fpath = safe_child_path(UPLOAD_FOLDER, filename)
@@ -10038,6 +10070,12 @@ def show_message_box(msg_type, title, message):
         return False if msg_type == 'yesno' else None
 
 
+def _open_local_page(path):
+    import webbrowser
+    port = getattr(app, 'current_port', 5000)
+    webbrowser.open('http://127.0.0.1:{}{}'.format(port, path), new=2)
+
+
 def on_show_ip_config(icon, item):
     """通过浏览器打开主页，网络配置功能已集成在托盘菜单"""
     import webbrowser
@@ -10052,15 +10090,9 @@ def on_set_current_ip_static(icon, item):
         control_path = os.path.join(
             os.environ.get('WINDIR', r'C:\Windows'), 'System32', 'control.exe')
         subprocess.Popen([control_path, 'ncpa.cpl'])
-        show_message_box(
-            "info",
-            "网络适配器设置",
-            "已打开 Windows 网络连接。\n\n"
-            "请选中正在使用的网卡，打开“属性”并设置 IPv4。"
-            "网关和子网掩码请使用公司网络提供的实际参数；"
-            "程序不会猜测参数或自动修改网卡，以免造成断网。")
     except Exception as e:
-        show_message_box("error", "无法打开网络设置", str(e))
+        print("无法打开网络设置: {}".format(e))
+        _tray_notify(icon, '无法打开网络设置', str(e))
 
 
 
@@ -10072,13 +10104,9 @@ def on_enable_dhcp(icon, item):
         control_path = os.path.join(
             os.environ.get('WINDIR', r'C:\Windows'), 'System32', 'control.exe')
         subprocess.Popen([control_path, 'ncpa.cpl'])
-        show_message_box(
-            "info",
-            "网络适配器设置",
-            "已打开 Windows 网络连接。\n\n"
-            "请选中要配置的网卡，打开 IPv4 属性并选择自动获取 IP 地址。")
     except Exception as e:
-        show_message_box("error", "无法打开网络设置", str(e))
+        print("无法打开网络设置: {}".format(e))
+        _tray_notify(icon, '无法打开网络设置', str(e))
 
 def on_open_github(icon, item):
     """打开LanPrinting 项目主页页面"""
@@ -10141,35 +10169,18 @@ def on_reset_config(icon, item):
 def on_change_port(icon, item):
     """Open a loopback-only page for changing the service port."""
     try:
-        import webbrowser
-        port = getattr(app, 'current_port', 5000)
-        webbrowser.open(
-            'http://127.0.0.1:{}/settings/port'.format(port), new=2)
+        _open_local_page('/settings/port')
     except Exception as e:
-        show_message_box("error", "无法打开端口设置", str(e))
+        print("无法打开端口设置: {}".format(e))
+        _tray_notify(icon, '无法打开端口设置', str(e))
 
 def on_clean_logs(icon, item):
-    """手动清理日志"""
+    """在本机网页管理日志，避免托盘消息回调里的模态对话框。"""
     try:
-        result = show_message_box(
-            "yesnocancel",
-            "清理日志确认",
-            "选择日志清理方式：\n\n"
-            "是 - 按大小清理，保留最新1000条\n"
-            "否 - 按日期清理，删除7天前的记录\n"
-            "取消 - 不清理")
-        
-        if result is True:
-            # 按大小清理
-            clean_old_logs()
-            show_message_box("info", "清理完成", "已按大小清理日志，保留最新1000条记录")
-        elif result is False:
-            # 按日期清理
-            clean_old_logs_by_date()
-            show_message_box("info", "清理完成", "已删除7天前的日志记录")
-    
+        _open_local_page('/settings/logs')
     except Exception as e:
-        print(f"手动清理日志失败: {e}")
+        print("无法打开日志管理: {}".format(e))
+        _tray_notify(icon, '无法打开日志管理', str(e))
 
 def _tray_notify(icon, title, message):
     """托盘气泡通知，失败时静默（部分环境不支持）。"""
@@ -10209,54 +10220,12 @@ def on_cleanup_scan_now(icon, item):
 
 
 def on_view_log_info(icon, item):
-    """查看日志信息"""
+    """在本机网页查看日志信息。"""
     try:
-        if os.path.exists(LOG_FILE):
-            file_size = os.path.getsize(LOG_FILE)
-            with open(LOG_FILE, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
-            
-            size_mb = file_size / (1024 * 1024)
-            
-            # 获取最早和最新的日志时间
-            first_date = "未知"
-            last_date = "未知"
-            
-            try:
-                if lines:
-                    # 第一条记录
-                    first_line = lines[0].strip()
-                    if len(first_line) >= 19:
-                        first_date = first_line[:19]
-                    
-                    # 最后一条记录
-                    last_line = lines[-1].strip()
-                    if len(last_line) >= 19:
-                        last_date = last_line[:19]
-            except:
-                pass
-            
-            info = f""" 打印日志信息
-
- 文件大小: {size_mb:.2f} MB
- 记录总数: {len(lines)} 条
- 最早记录: {first_date}
- 最新记录: {last_date}
- 文件路径: {LOG_FILE}
-
- 自动清理规则:
-• 文件超过5MB时保留最新1000条
-• 每天下午3点清理7天前的记录
-• 每天检查一次文件大小"""
-            
-            show_message_box("info", "日志信息", info)
-        else:
-            show_message_box(
-                "info", "日志信息",
-                "当前为正常模式，不产生日志文件。"
-                "请用 debug 启动脚本运行以记录日志。")
+        _open_local_page('/settings/logs')
     except Exception as e:
-        print(f"查看日志信息失败: {e}")
+        print("无法打开日志管理: {}".format(e))
+        _tray_notify(icon, '无法打开日志管理', str(e))
 
 def on_clear_console(icon, item):
     """手动清理控制台"""
@@ -10679,25 +10648,7 @@ if __name__ == '__main__':
             if len(PRINTERS) > 3:
                 print(f"   ... 还有 {len(PRINTERS) - 3} 台打印机")
         else:
-            print("       未检测到可用的物理打印机")
-            print("       程序仍可运行，但打印功能可能受限")
-            print("       请检查:")
-            print("      - 打印机是否正确连接")
-            print("      - 打印机驱动是否已安装")
-            print("      - Windows打印机和扫描仪设置")
-            
-            # 显示打印机检测提示
-            show_error_dialog(
-                "打印机检测提示",
-                "未检测到可用的物理打印机。\n\n"
-                "请检查：\n"
-                "• 打印机是否正确连接并开机\n"
-                "• 打印机驱动程序是否已安装\n"
-                "• Windows 设置 > 打印机和扫描仪中是否显示\n"
-                "• 尝试重启程序或点击界面中的'刷新'按钮\n\n"
-                "程序仍可正常运行，检测到打印机后即可使用。",
-                is_critical=False
-            )
+            print("未检测到实体打印机，仍可使用扫描功能。连接打印机并安装驱动后，在打印页点击刷新。")
         
         print("服务器将启动在: http://{}:{}".format(local_ip, port))
         print("=" * 60)

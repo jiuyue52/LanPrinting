@@ -50,7 +50,33 @@
 
 可在 64 位 Windows 构建机上运行 `.\build-win7.ps1`。脚本使用锁定的 Python 3.8.10 和依赖版本，先运行测试，再由 PyInstaller 生成目录式程序并打包为 `dist\lan-printing-win7-x64.zip`；解压后运行 `print_server2.6\print_server2.6.exe`。上传到 `main` 后，GitHub Actions 也会自动构建同名 ZIP，可从该次工作流的 Artifacts 下载。它不是上游 README 所列的单文件 exe。
 
-目标系统是 Windows 7 SP1 x64；需安装 [Universal C Runtime 更新 KB2999226](https://support.microsoft.com/en-us/servicing/os/windows/2020/04/update-for-universal-c-runtime-in-windows) 并重启。PyInstaller 4.10 文档说明 Windows 7 可能可运行，但不属于其支持范围，因此本包不宣称获得 PyInstaller 官方 Win7 支持。此构建不内置 Poppler，PDF 打印仍需目标机能从系统 PATH 或 `POPPLER_PATH` 找到 Poppler。构建机上的测试和自检只能验证程序包本身，不能证明目标 Win7 的打印机、扫描仪和 PDF 环境可用，仍须在实际设备上确认。
+### Windows 7 部署
+
+下载 Actions 的 `lan-printing-win7-x64.zip`，解压到一个有写入权限的文件夹，再运行解压目录中的 `print_server2.6\print_server2.6.exe`。这是目录式便携包：目标电脑不需要另装 Python，也不需要逐个安装项目依赖。配置、扫描件和上传文件会保存在程序目录中；请将整个解压目录留在固定位置，避免从临时文件夹运行。
+
+目标系统是 Windows 7 SP1 x64，并需要 Universal C Runtime（UCRT）。KB2999226 是给旧版 Windows 提供 UCRT 的更新；Win7 SP1 上可能已由 Windows Update 安装。只有系统尚未安装时才需要安装该更新，按微软说明完成后重启电脑。Windows 10/11 已包含 UCRT，不用为本程序单独安装 KB2999226。
+
+PyInstaller 是将 Python 程序和依赖打包成可执行文件的工具；这个包使用 PyInstaller 4.10。该版本的 Windows 文档说明 Windows 7 理论上可能运行，但不在官方支持范围内。这表示在 Win7 上运行需要实际验证，并不等于程序一定无法启动。此项目会继续以 Win7 SP1 x64 为兼容目标，但不会把此目标说成 PyInstaller 官方支持的平台。
+
+### PDF 与 Poppler
+
+Poppler 是一组 PDF 转换工具。多数情况下程序会优先交给浏览器、Adobe Reader 或系统默认 PDF 阅读器打印，不会用到 Poppler；只有这些路径不可用而启动 PDF 转高分辨率位图的备用方案时，才需要它。这个 Windows 包没有附带 Poppler。
+
+如需该备用方案，可准备包含 `pdftoppm.exe` 和 `pdfinfo.exe` 的 Poppler `bin` 文件夹，并在启动程序前设置 `POPPLER_PATH` 指向这个文件夹。请将 LanPrinting 解压到当前用户有写入权限、且会长期保留的位置（例如用户目录下的文件夹），因为程序会在其目录中保存配置和临时文件。下面的两条路径只是示例，需分别替换成实际的 LanPrinting 文件夹和 Poppler `bin` 文件夹：
+
+```powershell
+$env:POPPLER_PATH = "$env:USERPROFILE\Tools\poppler\Library\bin"
+Set-Location "$env:USERPROFILE\LanPrinting\print_server2.6"
+.\print_server2.6.exe
+```
+
+设置环境变量后要重新启动 LanPrinting 才会读取。Poppler 只供 PDF 位图回退使用；下载某个较新的 Poppler 压缩包不代表它已在 Win7 上验证。
+
+### 打印机显示和能力
+
+只有 OneNote、Microsoft Print to PDF、传真等虚拟打印机时，打印列表会显示“未检测到实体打印机”，打印按钮不可用；扫描仍可使用。连接实际打印机并安装驱动后，在页面点击“刷新”。双面选项由打印机驱动报告的能力决定；只报告不支持双面的设备就只显示单面。
+
+构建机上的测试和自检只能验证程序包本身，不能证明目标 Win7 的打印机、扫描仪和 PDF 环境可用，仍须在实际设备上确认。托盘菜单中的日志查看和清理会打开仅限本机访问的网页；关闭网页或取消确认都不会清理。静态 IP 和 DHCP 菜单会打开 Windows 网卡设置，具体网络参数仍需按公司提供的数据手动填写。
 
 ## 源码运行
 
@@ -76,10 +102,10 @@ Web 页面需要支持 Fetch API 的现代浏览器；IE 11 不支持页面所�
 
 ## 本分支验证范围
 
-- Windows x64 Python 3.8.10 环境中，23 项自动化测试通过，2 项符号链接测试因当前权限跳过；主程序自检通过。
+- Windows x64 Python 3.8.10 环境中，28 项自动化测试通过，2 项符号链接测试因当前权限跳过；主程序自检通过。
 - 图片打印逻辑还在 Microsoft Print to PDF 上做过 GDI 检查；这不等同于公司 Win7 实机或实体打印机验证。
 - 当前没有在 Windows 7 实机或连接打印机、扫描仪的环境中验证本分支；Win7 运行结果仍需在目标电脑上确认。
-- 托盘的静态 IP / DHCP 项目会打开 Windows 网卡设置页，由用户按公司网络参数手动设置。程序不会再猜网关或子网掩码，也不会自动修改网卡。
+- 托盘的静态 IP / DHCP 项目会打开 Windows 网卡设置页，由用户按公司网络参数手动设置。程序不会猜网关或子网掩码，也不会自动修改网卡。
 
 ## 代码来源与致谢
 
