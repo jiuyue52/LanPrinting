@@ -24,6 +24,12 @@ import win32com.client as win32com_client
 # 托盘相关
 import threading
 import sys
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, 'reconfigure'):
+        try:
+            _stream.reconfigure(errors='backslashreplace')
+        except Exception:
+            pass
 import pystray
 from PIL import Image, ImageDraw
 PIL_LANCZOS = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS')
