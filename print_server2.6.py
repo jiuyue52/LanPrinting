@@ -501,6 +501,11 @@ except Exception as _e:
     print(f"检测 Poppler 路径时出错: {_e}")
 
 # 其他启动时诊断信息，便于快速确认运行环境
+def _safe_console_text(value):
+    encoding = getattr(sys.stdout, 'encoding', None) or 'ascii'
+    return str(value).encode(encoding, 'backslashreplace').decode(encoding)
+
+
 try:
     print(f"Python executable: {sys.executable}")
     print(f"Working directory: {os.getcwd()}")
@@ -516,13 +521,13 @@ try:
         import win32print
         try:
             default_pr = win32print.GetDefaultPrinter()
-            print(f"Default printer: {default_pr}")
+            print(f"Default printer: {_safe_console_text(default_pr)}")
         except Exception:
-            print("Default printer: 未能检测到")
+            print("Default printer: unavailable")
     except Exception:
-        print("win32print not available, 跳过默认打印机检测")
+        print("win32print not available; skipped default printer check")
 except Exception as _e:
-    print(f"启动时环境诊断出错: {_e}")
+    print(f"Startup diagnostic error: {_safe_console_text(_e)}")
 
 # 全局服务状态管理
 class ServiceManager:
