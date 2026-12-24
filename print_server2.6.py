@@ -951,10 +951,12 @@ DEFAULT_CONFIG = {
     'template_retention_days': 0,
 }
 _CONFIG_WRITE_NOTICE_SHOWN = False
+_CONFIG_LOAD_ERROR = None
 
 def load_config():
     """Load user settings or create defaults once without overwriting a file."""
-    global _CONFIG_WRITE_NOTICE_SHOWN
+    global _CONFIG_LOAD_ERROR, _CONFIG_WRITE_NOTICE_SHOWN
+    _CONFIG_LOAD_ERROR = None
     try:
         if not os.path.exists(CONFIG_FILE):
             try:
@@ -964,6 +966,7 @@ def load_config():
             except FileExistsError:
                 pass
             except OSError as e:
+                _CONFIG_LOAD_ERROR = str(e)
                 if not _CONFIG_WRITE_NOTICE_SHOWN:
                     print("无法创建配置文件，暂用默认设置: {}".format(e))
                     _CONFIG_WRITE_NOTICE_SHOWN = True
@@ -974,6 +977,7 @@ def load_config():
             raise ValueError('配置文件内容必须是 JSON 对象')
         return dict(DEFAULT_CONFIG, **config)
     except Exception as e:
+        _CONFIG_LOAD_ERROR = str(e)
         print(f"配置文件加载失败: {e}，使用默认配置")
         return dict(DEFAULT_CONFIG)
 
@@ -3537,8 +3541,13 @@ HTML = '''
         .app-head {justify-content:space-between;flex-wrap:wrap;margin-bottom:24px}
         .app-tools {flex-wrap:wrap}
         .log-link {display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:44px;padding:8px 12px;border:1px solid #d5dfed;border-radius:10px;color:#456080;text-decoration:none;font-size:14px;font-weight:600}
-        .log-link:hover {background:#edf2fa;color:#205cce}
+        .utility-links {display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+        .log-link {background:#fff;transition:background-color .16s ease,border-color .16s ease,color .16s ease}
+        .log-link:hover {background:#edf2fa;border-color:#bfcee2;color:#205cce}
         .log-link:focus-visible {outline:3px solid #86b7fe;outline-offset:2px}
+        .log-link svg {flex:0 0 auto}
+        .config-warning {margin:0 0 16px;padding:14px 16px;border:1px solid #f1cf8a;border-radius:12px;background:#fff9eb;color:#704b08;font-size:14px}
+        .config-warning strong {display:block;margin-bottom:3px;color:#7b5000}
         .app-brand {text-decoration:none;color:#182f50}
         .app-brand h1 {margin:0;font-size:1.4rem;font-weight:700}
         .app-brand small {display:block;font-size:.8rem;color:#60728b;margin-top:2px}
@@ -3592,6 +3601,7 @@ HTML = '''
             .app-tools {width:100%;gap:8px}
             .app-tools .mode-bar {width:auto;flex:1}
             .app-tools .mode-bar .btn {min-width:64px;padding:8px 10px}
+            .utility-links {flex:1}
             .mode-bar {width:100%}
             .mode-bar .btn {flex:1;min-height:44px}
             #printButton {width:100%}
@@ -3616,6 +3626,13 @@ HTML = '''
             #scannedFilesList .btn-group .btn {flex:1 1 auto;padding:6px 5px;font-size:13px}
             #scannedFilesList > .card {box-shadow:none}
             .file-drop-area {padding:18px 10px}
+        }
+        @media (max-width: 600px) {
+            .app-tools {display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+            .app-tools .mode-bar {width:100%;min-width:0}
+            .utility-links {display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));width:100%}
+            .utility-links .log-link {width:100%;justify-content:flex-start}
+            .config-warning {padding:12px}
         }
         @media (max-width: 420px) {
             .settings-grid {grid-template-columns:1fr}
@@ -3654,20 +3671,34 @@ HTML = '''
             <button type="button" class="btn btn-outline-primary" id="printTabBtn" onclick="switchTab('print')">打印</button>
             <button type="button" class="btn btn-primary" id="scanTabBtn" onclick="switchTab('scan')">扫描</button>
         </nav>
+        <nav class="utility-links" aria-label="实用功能">
         {% if show_log_settings %}
         <a class="log-link" href="/settings/logs">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 12h7m-7 4h7"/></svg>
-            日志管理
+            <span>日志管理</span>
         </a>
         {% endif %}
         {% if file_transfer_enabled %}
-        <a class="log-link" href="/shared">文件传输</a>
+        <a class="log-link" href="/shared">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 16V4m0 0L8 8m4-4 4 4"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg>
+            <span>文件传输</span>
+        </a>
         {% endif %}
         {% if templates_enabled %}
-        <a class="log-link" href="/templates">常用模板</a>
+        <a class="log-link" href="/templates">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 5h6l2 2h8v12H4z"/><path d="M4 9h16"/></svg>
+            <span>常用模板</span>
+        </a>
         {% endif %}
+        </nav>
         </div>
     </header>
+    {% if config_error %}
+    <section class="config-warning" role="alert">
+        <strong>配置文件无法读取或创建</strong>
+        当前使用默认设置，文件传输和模板入口可能因此隐藏。请检查程序根目录的 config.json 格式，以及程序目录是否有写入权限；Windows 路径可写成 C:/Tools/poppler/bin，或把反斜杠写成双反斜杠。修正后刷新页面即可。
+    </section>
+    {% endif %}
 
     <!-- 打印管理内容 -->
     <div class="tab-content" id="printTab" style="display: none;">
@@ -9521,6 +9552,8 @@ def submit_print():
 def upload_file():
     files = get_file_list()  # 使用新的文件列表函数
     logs = get_logs()
+    config = load_config()
+    config_error = bool(_CONFIG_LOAD_ERROR)
     
     # 环境状态检测已取消
     env_status = None
@@ -9550,8 +9583,9 @@ def upload_file():
                                 env_status=env_status, current_port=current_port,
                                 port_from_config=port_from_config,
                                 show_log_settings=can_manage_logs(),
-                                file_transfer_enabled=load_config().get('file_transfer_enabled') is True,
-                                templates_enabled=load_config().get('templates_enabled') is True)
+                                file_transfer_enabled=config.get('file_transfer_enabled') is True,
+                                templates_enabled=config.get('templates_enabled') is True,
+                                config_error=config_error)
  
 def _port_settings_page(message='', is_error=False):
     """Render the loopback-only port settings form."""

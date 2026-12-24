@@ -15,6 +15,7 @@ from unittest.mock import patch
 if sys.platform != 'win32':
     raise unittest.SkipTest('The print server requires Windows')
 
+import launcher
 import print_tasks
 from PIL import Image
 
@@ -230,6 +231,49 @@ class PrintWorkflowTests(unittest.TestCase):
                 self.server.set_autostart(True)
                 self.assertEqual(save_registry.call_args.args[-1],
                                  self.server.subprocess.list2cmdline([str(launcher)]))
+
+    def test_launcher_finds_runtime_beside_fallback_launcher_path(self):
+        stale_root = self.folder / 'old shortcut target'
+        active_root = self.folder / 'LanPrinting'
+        runtime = active_root / 'runtime'
+        runtime.mkdir(parents=True)
+        server = runtime / 'print_server2.6.exe'
+        server.touch()
+        found, checked = launcher.find_server_executable([
+            str(stale_root / 'LanPrinting.exe'),
+            str(active_root / 'LanPrinting.exe'),
+        ])
+        self.assertEqual(found, str(server))
+        self.assertEqual(len(checked), 2)
+
+    def test_launcher_can_read_current_windows_executable_path(self):
+        module_path = launcher._windows_module_path()
+        self.assertTrue(os.path.isabs(module_path))
+        self.assertTrue(os.path.isfile(module_path))
+
+    def test_home_shows_enabled_optional_links_and_warns_about_invalid_config(self):
+        config = self.server.load_config()
+        page = self.client.get('/').get_data(as_text=True)
+        self.assertNotIn('href="/shared"', page)
+        self.assertNotIn('href="/templates"', page)
+        self.assertNotIn('配置文件无法读取或创建', page)
+
+        config.update(file_transfer_enabled=True, templates_enabled=True)
+        self.assertTrue(self.server.save_config(config))
+        page = self.client.get('/').get_data(as_text=True)
+        self.assertIn('href="/shared"', page)
+        self.assertIn('href="/templates"', page)
+        self.assertIn('utility-links', page)
+        self.assertNotIn('配置文件无法读取或创建', page)
+
+        Path(self.server.CONFIG_FILE).write_text(
+            r'{"poppler_path":"C:\Users\print\poppler\bin"}',
+            encoding='utf-8')
+        page = self.client.get('/').get_data(as_text=True)
+        self.assertIn('配置文件无法读取或创建', page)
+        self.assertIn('config-warning', page)
+        self.assertNotIn('href="/shared"', page)
+        self.assertNotIn('href="/templates"', page)
 
     def test_poppler_config_requires_explicit_enable_and_valid_bin(self):
         self.server.CONFIG_FILE = str(self.folder / 'config.json')

@@ -28,6 +28,8 @@ template_retention_days         模板保留天数；默认 0 表示不自动清
 
 文件传输和模板入口不要求账户登录，只在可信任的公司或家庭局域网开启。
 文件传输单次请求最大 100 MB。模板文件由服务电脑放入 templates 文件夹。
+开关请写 JSON 布尔值 true（不加引号）。Windows 路径可写成 C:/Tools/poppler/bin，
+或把反斜杠写成双反斜杠。若首页显示配置文件错误提示，修正根目录 config.json 后刷新。
 
 升级时请先退出旧程序，保留原有 config.json、scanned_files 和 uploads，
 再替换 LanPrinting.exe、runtime、debug.cmd 和本说明。
