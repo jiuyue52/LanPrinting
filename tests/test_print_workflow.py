@@ -367,7 +367,8 @@ class PrintWorkflowTests(unittest.TestCase):
                           'printer': '前台', 'copies': '2'})
             self.assertEqual(printed.status_code, 302)
             print_photo.assert_called_once()
-            self.assertEqual(print_photo.call_args.args[0], str(printable))
+            self.assertTrue(os.path.samefile(
+                print_photo.call_args.args[0], str(printable)))
             self.assertEqual(print_photo.call_args.args[2], 2)
             self.assertTrue(printable.exists())
 
