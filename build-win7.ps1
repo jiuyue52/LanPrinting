@@ -66,6 +66,7 @@ foreach ($file in @('print_server2.6.exe', 'python38.dll', 'logo.ico', 'bootstra
 }
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 $zip = Join-Path (Resolve-Path -LiteralPath $OutputDir).Path 'lan-printing-win7-x64.zip'
+if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 [IO.Compression.ZipFile]::CreateFromDirectory($bundle, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
 $smoke = Join-Path $work 'smoke'
 [IO.Compression.ZipFile]::ExtractToDirectory($zip, $smoke)

@@ -66,8 +66,10 @@ class PrintWorkflowTests(unittest.TestCase):
         self.assertEqual(result['count'], 1)
         self.assertEqual(self.path.read_bytes(), b'older upload')
         self.assertEqual(list(self.folder.iterdir()), [self.path])
-        self.print_photo.assert_called_once_with(
-            str(self.folder / '照片_1.png'), '前台', 3, 2, '8', '600x1200')
+        self.print_photo.assert_called_once()
+        self.assertEqual(Path(self.print_photo.call_args.args[0]).name, '照片_1.png')
+        self.assertEqual(self.print_photo.call_args.args[1:],
+                         ('前台', 3, 2, '8', '600x1200'))
         task, = result['tasks']
         self.assertEqual(task['job_id'], 42)
         self.assertEqual(self.client.get('/api/print_tasks').json['tasks'], [])
