@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-#仓库地址：https://github.com/YXuuan/lan-printing_fork
+#仓库地址：https://github.com/jiuyue52/LanPrinting
 
 import os
 import html
@@ -55,6 +55,8 @@ try:
         sys.path.insert(0, _script_dir)
 except Exception:
     pass
+from photo_print import print_photo
+from print_tasks import PrintTasks, describe, read_queue
 from file_paths import (
     max_upload_filename_length,
     safe_child_path,
@@ -248,6 +250,8 @@ CONSOLE_WINDOW = None
 CONSOLE_VISIBLE = True
 
 # 打印和扫描互斥状态管理
+PRINT_TASKS = PrintTasks()
+DEVICE_LOCK = threading.Lock()
 DEVICE_STATUS = {
     'is_printing': False,
     'is_scanning': False,
@@ -261,6 +265,23 @@ DEVICE_STATUS = {
 # 每页 Transfer 并处理后即时更新，供前端轮询实时展示进度与已处理文件。
 SCAN_TASKS = {}
 SCAN_TASKS_LOCK = threading.Lock()
+
+
+def claim_device(kind, client):
+    with DEVICE_LOCK:
+        if DEVICE_STATUS['is_printing'] or DEVICE_STATUS['is_scanning']:
+            return False
+        DEVICE_STATUS['is_printing' if kind == 'print' else 'is_scanning'] = True
+        DEVICE_STATUS[kind + '_start_time'] = time.time()
+        DEVICE_STATUS[kind + '_client'] = client
+        return True
+
+
+def release_device(kind):
+    with DEVICE_LOCK:
+        DEVICE_STATUS['is_printing' if kind == 'print' else 'is_scanning'] = False
+        DEVICE_STATUS[kind + '_start_time'] = None
+        DEVICE_STATUS[kind + '_client'] = ''
 
 
 def _scan_task_init(task_id, total_hint):
@@ -700,10 +721,10 @@ def clean_old_files(folder=None, expire_seconds=3600):
                 deleted_count = 0
                 for fpath, fname in files_to_check:
                     try:
-                        file_age = current_time - os.path.getmtime(fpath)
-                        if file_age > 600:  # 10分钟
-                            os.remove(fpath)
-                            deleted_count += 1
+                        with DEVICE_LOCK:
+                            if not DEVICE_STATUS['is_printing'] and current_time - os.path.getmtime(fpath) > 600:
+                                os.remove(fpath)
+                                deleted_count += 1
                     except (OSError, FileNotFoundError):
                         # 文件可能已被其他进程删除，忽略错误
                         continue
@@ -2293,69 +2314,23 @@ WScript.Quit 0
  
 # 获取本机局域网IP
 def get_local_ip():
-    """获取本机IP地址 - 支持内网穿透"""
+    """Ask Windows for the outgoing interface without sending data to the internet."""
     try:
-        # 尝试连接外部服务器获取本机IP
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(2)  # 减少超时时间，快速失败
-        s.connect(('8.8.8.8', 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        # 如果外网不通，尝试获取本地网络接口IP
-        try:
-            # 方案2：通过获取本机hostname对应的IP
-            hostname = socket.gethostname()
-            ip = socket.gethostbyname(hostname)
-            if ip and ip != '127.0.0.1':
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(('192.0.2.1', 80))
+            ip = sock.getsockname()[0]
+            if not ip.startswith(('127.', '169.254.')):
                 return ip
-        except Exception:
-            pass
-        
-        """获取本机局域网IP，优先返回非回环地址"""
-        import socket
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(('8.8.8.8', 80))
-            ip = s.getsockname()[0]
-            s.close()
-            if ip and not ip.startswith('127.') and not ip.startswith('169.254.'):
+    except OSError:
+        pass
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if not ip.startswith(('127.', '169.254.')):
                 return ip
-        except Exception:
-            pass
-        return '127.0.0.1'
+    except OSError:
+        pass
+    return '127.0.0.1'
 
-def get_external_ip():
-    """获取公网IP地址（用于内网穿透检测）"""
-    import urllib.request
-    services = [
-        'https://ipv4.icanhazip.com',
-        'https://api.ipify.org',
-        'https://checkip.amazonaws.com',
-        'https://ipinfo.io/ip'
-    ]
-    for service in services:
-        try:
-            with urllib.request.urlopen(service, timeout=3) as response:
-                external_ip = response.read().decode('utf-8').strip()
-                if external_ip and '.' in external_ip and not external_ip.startswith(('192.168.', '10.', '172.')):
-                    return external_ip
-        except Exception:
-            continue
-    return None
-
-def detect_network_mode():
-    """检测网络模式：内网/公网/内网穿透"""
-    local_ip = get_local_ip()
-    external_ip = get_external_ip()
-    is_private = (local_ip.startswith(('192.168.', '10.', '172.')) or local_ip == '127.0.0.1')
-    if not is_private:
-        return "public"
-    elif local_ip == '127.0.0.1':
-        return "private"
-    else:
-        return "private"
 
 def get_current_ip_config():
     """Return the selected local address without guessing adapter settings."""
@@ -2401,274 +2376,6 @@ def detect_remote_desktop():
         print(f"检测远程桌面环境失败: {e}")
         return False
 
-def get_print_queue_jobs(printer_name=None):
-    """获取指定打印机的打印队列任务"""
-    try:
-        import win32print
-        jobs = []
-        
-        if printer_name:
-            # 获取指定打印机的任务
-            try:
-                printer_handle = win32print.OpenPrinter(printer_name)
-                job_list = win32print.EnumJobs(printer_handle, 0, -1, 1)
-                for job in job_list:
-                    jobs.append({
-                        'job_id': job['JobId'],
-                        'printer': printer_name,
-                        'document': job['pDocument'],
-                        'user': job['pUserName'],
-                        'status': job['Status'],
-                        'pages': job['PagesPrinted'],
-                        'size': job['Size']
-                    })
-                win32print.ClosePrinter(printer_handle)
-            except Exception as e:
-                print(f"获取打印机 {printer_name} 队列失败: {e}")
-        else:
-            # 获取所有打印机的任务
-            for printer in PRINTERS:
-                try:
-                    printer_handle = win32print.OpenPrinter(printer)
-                    job_list = win32print.EnumJobs(printer_handle, 0, -1, 1)
-                    for job in job_list:
-                        jobs.append({
-                            'job_id': job['JobId'],
-                            'printer': printer,
-                            'document': job['pDocument'],
-                            'user': job['pUserName'],
-                            'status': job['Status'],
-                            'pages': job['PagesPrinted'],
-                            'size': job['Size']
-                        })
-                    win32print.ClosePrinter(printer_handle)
-                except Exception as e:
-                    print(f"获取打印机 {printer} 队列失败: {e}")
-        
-        return jobs
-    except Exception as e:
-        print(f"获取打印队列失败: {e}")
-        return []
-
-# Windows打印任务状态常量
-JOB_STATUS_QUEUED = 0x0000
-JOB_STATUS_PAUSED = 0x0001
-JOB_STATUS_ERROR = 0x0002
-JOB_STATUS_DELETING = 0x0004
-JOB_STATUS_SPOOLING = 0x0008
-JOB_STATUS_PRINTING = 0x0010
-JOB_STATUS_OFFLINE = 0x0020
-JOB_STATUS_PAPEROUT = 0x0040
-JOB_STATUS_PRINTED = 0x0080
-JOB_STATUS_DELETED = 0x0100
-JOB_STATUS_BLOCKED_DEVQ = 0x0200
-JOB_STATUS_USER_INTERVENTION = 0x0400
-JOB_STATUS_RESTART = 0x0800
-JOB_STATUS_COMPLETE = 0x1000
-
-def get_job_status_description(status):
-    """获取打印任务状态描述"""
-    status_descriptions = []
-    if status & JOB_STATUS_QUEUED:
-        status_descriptions.append("排队中")
-    if status & JOB_STATUS_PAUSED:
-        status_descriptions.append("已暂停")
-    if status & JOB_STATUS_ERROR:
-        status_descriptions.append("错误")
-    if status & JOB_STATUS_DELETING:
-        status_descriptions.append("删除中")
-    if status & JOB_STATUS_SPOOLING:
-        status_descriptions.append("后台处理中")
-    if status & JOB_STATUS_PRINTING:
-        status_descriptions.append("正在打印")
-    if status & JOB_STATUS_OFFLINE:
-        status_descriptions.append("离线")
-    if status & JOB_STATUS_PAPEROUT:
-        status_descriptions.append("缺纸")
-    if status & JOB_STATUS_PRINTED:
-        status_descriptions.append("已打印")
-    if status & JOB_STATUS_COMPLETE:
-        status_descriptions.append("已完成")
-    
-    return ", ".join(status_descriptions) if status_descriptions else "未知状态"
-
-def is_job_actively_printing(status):
-    """检查任务是否正在打印"""
-    return bool(status & (JOB_STATUS_PRINTING | JOB_STATUS_SPOOLING))
-
-def is_job_cancellable(status):
-    """检查任务是否可以取消"""
-    # 不可取消的状态：已完成、已打印、正在删除
-    uncancellable = (JOB_STATUS_PRINTED | JOB_STATUS_COMPLETE | JOB_STATUS_DELETED | JOB_STATUS_DELETING)
-    return not bool(status & uncancellable)
-
-def cancel_print_jobs_by_document(document_name, printer_name=None, cancel_active=False):
-    """根据文档名取消打印任务
-    
-    Args:
-        document_name: 文档名
-        printer_name: 指定打印机名称，为None则搜索所有打印机
-        cancel_active: 是否取消正在打印的任务（默认False）
-    """
-    global DEVICE_STATUS
-    
-    try:
-        import win32print
-        cancelled_jobs = []
-        skipped_jobs = []
-        has_cancelled_any = False
-        
-        # 获取打印队列任务
-        jobs = get_print_queue_jobs(printer_name)
-        
-        for job in jobs:
-            # 检查文档名是否匹配（支持部分匹配）
-            if document_name.lower() in job['document'].lower() or \
-               os.path.splitext(document_name)[0].lower() in job['document'].lower():
-                
-                job_status = job['status']
-                status_desc = get_job_status_description(job_status)
-                is_printing = is_job_actively_printing(job_status)
-                is_cancellable = is_job_cancellable(job_status)
-                
-                print(f" 找到相关任务: {job['document']} (状态: {status_desc})")
-                
-                # 检查任务是否可取消
-                if not is_cancellable:
-                    print(f"[SKIP] 跳过任务 {job['document']}: 任务已完成或正在删除")
-                    skipped_jobs.append({
-                        'job_id': job['job_id'],
-                        'printer': job['printer'],
-                        'document': job['document'],
-                        'reason': '任务已完成或正在删除',
-                        'status': status_desc
-                    })
-                    continue
-                
-                # 检查是否正在打印
-                if is_printing and not cancel_active:
-                    print(f"[SKIP] 跳过正在打印的任务: {job['document']} (状态: {status_desc})")
-                    print(f"    提示: 如需强制取消正在打印的任务，请使用带参数的API")
-                    skipped_jobs.append({
-                        'job_id': job['job_id'],
-                        'printer': job['printer'],
-                        'document': job['document'],
-                        'reason': '正在打印，需要显式授权才能取消',
-                        'status': status_desc
-                    })
-                    continue
-                
-                # 尝试取消任务
-                try:
-                    # 打开打印机句柄
-                    printer_handle = win32print.OpenPrinter(job['printer'])
-                    
-                    # 取消打印任务
-                    win32print.SetJob(printer_handle, job['job_id'], 0, None, win32print.JOB_CONTROL_CANCEL)
-                    
-                    cancelled_jobs.append({
-                        'job_id': job['job_id'],
-                        'printer': job['printer'],
-                        'document': job['document'],
-                        'status': status_desc,
-                        'was_printing': is_printing
-                    })
-                    
-                    action = "已强制取消" if is_printing else "已取消"
-                    print(f" {action}打印任务: {job['document']} (任务ID: {job['job_id']}, 状态: {status_desc})")
-                    
-                    win32print.ClosePrinter(printer_handle)
-                    has_cancelled_any = True
-                    
-                except Exception as e:
-                    print(f" 取消打印任务失败: {job['document']} - {e}")
-                    skipped_jobs.append({
-                        'job_id': job['job_id'],
-                        'printer': job['printer'],
-                        'document': job['document'],
-                        'reason': f'取消失败: {e}',
-                        'status': status_desc
-                    })
-        
-        # 如果成功取消了任何打印任务，重置全局打印状态并释放WIA设备
-        if has_cancelled_any and DEVICE_STATUS['is_printing']:
-            print("[RESET] 重置打印设备状态（已取消打印任务）")
-            DEVICE_STATUS['is_printing'] = False
-            DEVICE_STATUS['print_start_time'] = None
-            DEVICE_STATUS['print_client'] = ''
-            
-            # 重启WIA服务并回收本进程对象，避免结束无关进程。
-            print("[INFO] 释放WIA扫描设备以避免冲突...")
-            try:
-                force_release_wia_device()
-            except Exception as e:
-                print(f"[WARN] WIA设备释放异常（非致命）: {e}")
-        
-        return {
-            'cancelled': cancelled_jobs,
-            'skipped': skipped_jobs,
-            'total_found': len(cancelled_jobs) + len(skipped_jobs)
-        }
-        
-    except Exception as e:
-        print(f"取消打印任务失败: {e}")
-        return {
-            'cancelled': [],
-            'skipped': [],
-            'total_found': 0,
-            'error': str(e)
-        }
-
-def clear_all_print_queues():
-    """清空所有打印机的打印队列"""
-    global DEVICE_STATUS
-    
-    try:
-        import win32print
-        cleared_count = 0
-        
-        for printer in PRINTERS:
-            try:
-                printer_handle = win32print.OpenPrinter(printer)
-                
-                # 获取所有任务
-                job_list = win32print.EnumJobs(printer_handle, 0, -1, 1)
-                
-                # 取消所有任务
-                for job in job_list:
-                    try:
-                        win32print.SetJob(printer_handle, job['JobId'], 0, None, win32print.JOB_CONTROL_CANCEL)
-                        cleared_count += 1
-                        print(f" 已取消: {printer} - {job['pDocument']} (任务ID: {job['JobId']})")
-                    except Exception as e:
-                        print(f" 取消任务失败: {job['pDocument']} - {e}")
-                
-                win32print.ClosePrinter(printer_handle)
-                
-            except Exception as e:
-                print(f"清理打印机 {printer} 队列失败: {e}")
-        
-        # 如果成功清空了任何打印任务，重置全局打印状态并释放WIA设备
-        if cleared_count > 0 and DEVICE_STATUS['is_printing']:
-            print("[RESET] 重置打印设备状态（已清空所有打印队列）")
-            DEVICE_STATUS['is_printing'] = False
-            DEVICE_STATUS['print_start_time'] = None
-            DEVICE_STATUS['print_client'] = ''
-            
-            # 重启WIA服务并回收本进程对象，避免结束无关进程。
-            print("[INFO] 释放WIA扫描设备以避免冲突...")
-            try:
-                force_release_wia_device()
-            except Exception as e:
-                print(f"[WARN] WIA设备释放异常（非致命）: {e}")
-        
-        return cleared_count
-        
-    except Exception as e:
-        print(f"清空打印队列失败: {e}")
-        return 0
-
-# 开机自启注册表操作
 def set_autostart(enable=True):
     exe_path = sys.executable
     key = r'Software\\Microsoft\\Windows\\CurrentVersion\\Run'
@@ -2693,7 +2400,7 @@ def get_autostart():
         return False
  
 app = Flask(__name__, static_folder=None)
-app.secret_key = 'print_server_secret_key'
+app.secret_key = secrets.token_bytes(32)
 PORT_SETTINGS_TOKEN = secrets.token_hex(32)
 
 # 配置静态文件路由 - 用于提供本地 Bootstrap 文件
@@ -2923,9 +2630,7 @@ def api_release_scanner():
                        client=DEVICE_STATUS.get('scan_client', ''),
                        elapsed=(round(time.time() - DEVICE_STATUS['scan_start_time'], 1)
                                 if DEVICE_STATUS.get('scan_start_time') else 0))
-            DEVICE_STATUS['is_scanning'] = False
-            DEVICE_STATUS['scan_start_time'] = None
-            DEVICE_STATUS['scan_client'] = ''
+            release_device('scan')
         
         if success:
             print("[SUCCESS] 扫描仪设备已成功释放")
@@ -2976,10 +2681,6 @@ def api_scan_async():
         batch_name = _sanitize_batch_name(data.get('batch_name')) or _default_batch_name()
         client_ip = get_client_ip()
 
-        if DEVICE_STATUS.get('is_scanning'):
-            return jsonify({'status': 'error', 'error': '扫描器正在忙碌中',
-                            'detail': '请稍后再试', 'client_ip': client_ip}), 409
-
         task_id = datetime.now().strftime('%Y%m%d%H%M%S%f') + '_' + str(random.randint(100, 999))
         _scan_task_init(task_id, SCAN_DUPLEX_MAX_PAGES if duplex else 1)
         _scan_task_update(task_id, client=client_ip, scanner=scanner_name,
@@ -3027,9 +2728,6 @@ def api_scan_async():
 
         def _worker():
             try:
-                DEVICE_STATUS['is_scanning'] = True
-                DEVICE_STATUS['scan_start_time'] = time.time()
-                DEVICE_STATUS['scan_client'] = client_ip
                 scan_event('STATE_BUSY', client=client_ip, session=task_id,
                            reason='异步扫描线程启动')
                 ok, message = start_scan_silent(
@@ -3059,13 +2757,19 @@ def api_scan_async():
                 print(f"[ERROR] 异步扫描线程异常: {e}")
             finally:
                 executor.shutdown(wait=True)
-                DEVICE_STATUS['is_scanning'] = False
-                DEVICE_STATUS['scan_start_time'] = None
-                DEVICE_STATUS['scan_client'] = ''
+                release_device('scan')
                 scan_event('STATE_IDLE', session=task_id, reason='异步扫描线程结束')
 
-        t = threading.Thread(target=_worker, daemon=True)
-        t.start()
+        if not claim_device('scan', client_ip):
+            executor.shutdown(wait=False)
+            with SCAN_TASKS_LOCK:
+                SCAN_TASKS.pop(task_id, None)
+            return jsonify(status='error', error='设备忙，请稍后再试'), 409
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except Exception:
+            release_device('scan')
+            raise
         resp = jsonify({'status': 'success', 'success': True, 'task_id': task_id,
                         'message': '扫描已开始，请查看实时进度', 'client_ip': client_ip})
         resp.headers['Access-Control-Allow-Origin'] = '*'
@@ -3160,19 +2864,8 @@ def api_trigger_scan():
                 'client_ip': client_ip
             }), 400
         
-        # 检查扫描器是否正在忙碌
-        if DEVICE_STATUS.get('is_scanning'):
-            return jsonify({
-                'status': 'error',
-                'error': '扫描器正在忙碌中',
-                'detail': '请稍后再试',
-                'client_ip': client_ip
-            }), 409
-        
-        # 标记扫描开始
-        DEVICE_STATUS['is_scanning'] = True
-        DEVICE_STATUS['scan_start_time'] = time.time()
-        DEVICE_STATUS['scan_client'] = client_ip
+        if not claim_device('scan', client_ip):
+            return jsonify(status='error', error='设备忙，请稍后再试'), 409
         scan_event('STATE_BUSY', reason='api_trigger_scan置位is_scanning',
                    client=client_ip, duplex=duplex, fmt=scan_format)
 
@@ -3209,9 +2902,7 @@ def api_trigger_scan():
                        client=DEVICE_STATUS.get('scan_client', ''),
                        elapsed=(round(time.time() - DEVICE_STATUS['scan_start_time'], 1)
                                 if DEVICE_STATUS.get('scan_start_time') else 0))
-            DEVICE_STATUS['is_scanning'] = False
-            DEVICE_STATUS['scan_start_time'] = None
-            DEVICE_STATUS['scan_client'] = ''
+            release_device('scan')
     
     except Exception as e:
         error_msg = str(e)
@@ -3409,28 +3100,6 @@ HTML = '''
         h1 { font-size: 2rem; margin-bottom: 1.5rem; }
         .author-info { font-size: 1.2rem; color: #6c757d; font-weight: normal; }
         .form-label { font-weight: 500; }
-        .print-form-grid {
-            row-gap: 1rem;
-        }
-        .print-form-grid .form-control,
-        .print-form-grid .form-select,
-        .print-form-grid .btn {
-            min-width: 0;
-        }
-        .print-form-grid .print-field,
-        .print-form-grid .print-file-area {
-            min-width: 180px;
-        }
-        .print-form-grid .print-file-area {
-            width: 100%;
-        }
-        .print-form-grid .print-file-area .file-drop-area {
-            width: 100%;
-            min-width: 100%;
-        }
-        .print-form-grid .print-submit-row {
-            min-width: 100%;
-        }
         .copies-custom-wrap {
             display: none;
             margin-top: 0.5rem;
@@ -3584,35 +3253,6 @@ HTML = '''
         .file-type-jpg, .file-type-jpeg, .file-type-png { background-color: #fd7e14; color: white; }
         .file-type-unknown { background-color: #6c757d; color: white; }
         
-        /* 页面切换按钮样式 */
-        .tab-switch-buttons {
-            margin-bottom: 2rem;
-        }
-        
-        .tab-switch-buttons .btn {
-            padding: 0.75rem 2rem;
-            font-weight: 500;
-            border-radius: 25px;
-            margin: 0 0.5rem;
-            transition: all 0.3s ease;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-        }
-        
-        .tab-switch-buttons .btn:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 4px 8px rgba(0,0,0,0.15);
-        }
-        
-        .tab-switch-buttons .btn.btn-primary {
-            background: linear-gradient(45deg, #007bff, #0056b3);
-            border: none;
-        }
-        
-        .tab-switch-buttons .btn.btn-outline-primary:hover {
-            background: linear-gradient(45deg, #007bff, #0056b3);
-            border-color: transparent;
-        }
-
         .inline-refresh-btn {
             border: none !important;
             background: transparent !important;
@@ -3691,7 +3331,7 @@ HTML = '''
         }
 
         .collapsible-help:not(.collapsed) .collapsible-help-toggle::after {
-            content: '收纳';
+            content: '收起';
         }
         
         /* 标签页内容淡入效果 */
@@ -3704,17 +3344,6 @@ HTML = '''
             to { opacity: 1; transform: translateY(0); }
         }
         
-        /* 扫描区域特殊样式 */
-        #scanTab .card {
-            border-left: 4px solid #17a2b8;
-            box-shadow: 0 4px 6px rgba(0,0,0,0.1);
-            transition: transform 0.2s ease;
-        }
-        
-        #scanTab .card:hover {
-            transform: translateY(-2px);
-        }
-
         /* 统一界面层次：保留现有结构，用更清楚的留白和对比度提升可读性。 */
         body {
             background: #f1f5fb;
@@ -3757,7 +3386,18 @@ HTML = '''
             overflow-wrap: anywhere;
             word-break: break-word;
         }
-        .queue-table { min-width: 620px; }
+        #printForm[aria-busy="true"] .print-file-area {pointer-events:none; opacity:.7}
+        .form-label, .upload-entry, #systemPrintQueueJobs, #printSubmitStatus {
+            max-width:100%; overflow-wrap:anywhere; word-break:break-word;
+        }
+        .upload-entry {display:flex; gap:10px; align-items:center; justify-content:space-between;
+                       padding:14px 0; border-bottom:1px solid #dfe7ef; flex-wrap:wrap}
+        .upload-entry > div:first-child {flex:1 1 210px; min-width:0}
+        .upload-entry small {display:block; color:#536780; margin-top:3px}
+        .receipt {border-left:3px solid #2863cf; padding:6px 12px; margin:8px 0; background:#f2f7ff}
+        .receipt.done {border-color:#64748b; background:#f6f8fa}
+        .receipt strong {display:block; font-size:0.95rem}
+        .receipt span {font-size:0.9rem; color:#334e68}
         .alert, .form-text, .small { overflow-wrap: anywhere; }
         .toast-alert {
             display: flex;
@@ -3806,6 +3446,7 @@ HTML = '''
                 padding: .65rem 1rem;
             }
             .file-drop-area { padding: 20px 14px; }
+            .file-list { max-height: none; overflow: visible; }
             .file-item {
                 align-items: flex-start;
                 flex-wrap: wrap;
@@ -3815,7 +3456,7 @@ HTML = '''
             .file-item .file-name { flex-basis: 100%; }
             .file-item .file-size { margin-left: 0; }
             .card-body { padding: 1rem; }
-            .queue-table { min-width: 620px; }
+
             .tab-switch-buttons .btn,
             #printTab .btn,
             #scanTab .btn {
@@ -3824,14 +3465,52 @@ HTML = '''
             .alert { padding: 12px; }
             .card-header.d-flex { align-items: flex-start; }
         }
+        .app-head, .app-brand, .mode-bar {display:flex;align-items:center;gap:12px}
+        .app-head {justify-content:space-between;flex-wrap:wrap;margin-bottom:24px}
+        .app-brand {text-decoration:none;color:#182f50}
+        .app-brand h1 {margin:0;font-size:1.4rem;font-weight:700}
+        .app-brand small {display:block;font-size:.8rem;color:#60728b;margin-top:2px}
+        .mode-bar {gap:4px;padding:4px;background:#edf2fa;border-radius:12px}
+        .mode-bar .btn {min-width:98px;padding:8px 15px;font-size:15px;border:0;font-weight:600}
+        .mode-bar .btn-outline-primary {color:#456080;background:transparent}
+        .mode-bar .btn-primary, #printButton, #scanButton.btn-primary {background:#205cce;border-color:#205cce;color:white}
+        .form-select, .form-control {min-height:44px;border-radius:9px;border-color:#d5dfed;font-size:16px}
+        .form-label {font-weight:600;color:#243f60;margin-bottom:7px;font-size:.94rem}
+        #printForm .print-field {min-width:0}
+        .file-drop-area {padding:26px 14px;margin:0;border-radius:14px}
+        .file-drop-area h5 {font-size:1rem;font-weight:600;color:#244b83}
+        .file-drop-area svg {color:#2563cf;margin-bottom:9px}
+        #printButton, #scanButton {font-size:16px;min-height:46px;font-weight:600}
+        .collapsible-help {border:1px solid #dce4ef;background:#f8fafc;color:#3b5370;border-radius:10px;margin-bottom:8px;padding:13px}
+        .collapsible-help-header h6 {font-size:14px;font-weight:600}
+        .card-header.bg-light {background:#f7faff !important;border-color:#e1e7f1}
+        .card-header h5, #systemPrintQueueTitle, #printTab h4 {font-size:1.05rem;font-weight:650}
+        .card-header h5 {color:#213c5d}
+        #scannedFilesList .table td:nth-child(2) {min-width:155px;max-width:360px}
+        #scannedFilesList input[type=checkbox] {width:18px;height:18px;accent-color:#205cce}
         @media (max-width: 767.98px) {
-            .mobile-scroll-hint {
-                display: block;
-                padding: 0 .25rem .35rem;
-                color: #64748b;
-                font-size: .8rem;
-            }
+            .app-head {margin-bottom:16px}
+            .mode-bar {width:100%}
+            .mode-bar .btn {flex:1;min-height:44px}
+            #printButton {width:100%}
+            #printForm .print-field:nth-of-type(2), #printForm .print-field:nth-of-type(3),
+            #printForm .print-field:nth-of-type(4), #printForm .print-field:nth-of-type(5) {width:50%}
+            #printForm .form-select {padding-left:9px;padding-right:26px;background-position:right 6px center;font-size:16px}
+            #scanTab .card-body, #scanTab .card-header {padding:12px}
+            #scannedFilesList .table, #scannedFilesList tbody {display:block;width:100%}
+            #scannedFilesList thead {display:none}
+            #scannedFilesList tr {display:grid;grid-template-columns:24px auto minmax(0,1fr);align-items:start;gap:6px;padding:12px;border-bottom:1px solid #e2e8f0}
+            #scannedFilesList td {border:0;padding:0;min-width:0;font-size:14px;overflow-wrap:anywhere}
+            #scannedFilesList .table td:nth-child(2) {min-width:0;grid-column:2 / -1;max-width:none}
+            #scannedFilesList td:nth-child(3) {grid-column:2}
+            #scannedFilesList td:nth-child(5) {grid-column:2 / -1;font-size:13px}
+            #scannedFilesList td:last-child {grid-column:1 / -1;margin-top:5px}
+            #scannedFilesList .btn-group {width:100%;flex-wrap:wrap}
+            #scannedFilesList .btn-group .btn {flex:1 1 auto;padding:6px 5px;font-size:13px}
+            #scannedFilesList > .card {box-shadow:none}
+            .file-drop-area {padding:18px 10px}
         }
+        @media (prefers-reduced-motion: reduce) { .tab-content {animation:none} }
     </style>
 </head>
 <body>
@@ -3848,20 +3527,20 @@ HTML = '''
     {% endif %}
 {% endwith %}
 <div class="container">
-    <h1 class="mb-4 text-center">内网打印及扫描服务 v2.6<br>
-    <span class="author-info"><a href="https://github.com/YXuuan/lan-printing_fork" target="_blank" style="color: #007bff; text-decoration: none;">【上游项目】</a></span></h1>
-    
-    <!-- 功能切换导航 -->
-    <div class="text-center mb-4">
-        <div class="btn-group" role="group" aria-label="功能切换">
-            <button type="button" class="btn btn-outline-primary" id="printTabBtn" onclick="switchTab('print')">
-                ️ 打印
-            </button>
-            <button type="button" class="btn btn-primary" id="scanTabBtn" onclick="switchTab('scan')">
-                 扫描
-            </button>
-        </div>
-    </div>
+    <header class="app-head">
+        <a class="app-brand" href="https://github.com/jiuyue52/LanPrinting" target="_blank" rel="noopener">
+            <svg width="46" height="46" viewBox="0 0 48 48" aria-hidden="true" fill="none">
+                <rect width="48" height="48" rx="13" fill="#205cce"/>
+                <path d="M15 17V9h18v8M15 33H9V19a2 2 0 0 1 2-2h26a2 2 0 0 1 2 2v14h-6" stroke="white" stroke-width="2.3" stroke-linejoin="round"/>
+                <path d="M15 27h18v12H15z" fill="white"/><path d="M19 31h10m-10 4h6" stroke="#205cce" stroke-width="1.6"/><circle cx="33" cy="22" r="1.8" fill="#8ef0ca"/>
+            </svg>
+            <div><h1>LanPrinting</h1><small>局域网打印与扫描</small></div>
+        </a>
+        <nav class="mode-bar" aria-label="功能切换">
+            <button type="button" class="btn btn-outline-primary" id="printTabBtn" onclick="switchTab('print')">打印</button>
+            <button type="button" class="btn btn-primary" id="scanTabBtn" onclick="switchTab('scan')">扫描</button>
+        </nav>
+    </header>
 
     <!-- 打印管理内容 -->
     <div class="tab-content" id="printTab" style="display: none;">
@@ -3886,8 +3565,7 @@ HTML = '''
                     </select>
                     <div class="form-text text-muted">
                         {% if printers %}
-                            <strong>️ 重要提醒:</strong> 请仔细选择打印机！程序会严格按照您的选择发送到指定打印机，不会回退到默认打印机。
-                            <br>已过滤虚拟打印机，自动选择默认打印机，可手动刷新列表
+                            请核对打印机名称，避免发到其他设备。
                         {% else %}
                             <span class="text-warning">️ 未检测到物理打印机，请检查打印机连接后点击刷新</span>
                         {% endif %}
@@ -3909,38 +3587,19 @@ HTML = '''
                         <option value="custom">自定义</option>
                     </select>
                     <div class="copies-custom-wrap" id="copiesCustomWrap">
-                        <input type="number" class="form-control" id="copiesCustomInput" min="1" max="9999" step="1" value="1" spellcheck="false">
+                        <input type="number" class="form-control" id="copiesCustomInput" name="custom_copies" min="1" max="9999" step="1" value="1" spellcheck="false">
                         <div class="form-text text-muted">输入自定义份数，提交时会自动使用该值</div>
                     </div>
                 </div>
                 <div class="col-md-4 print-field">
-                    <label class="form-label">单双面
+                    <label class="form-label" for="duplexSelect">单双面</label>
+                    <select name="duplex" class="form-select" id="duplexSelect">
+                        <option value="1">单面</option>
                         {% if printer_caps and printer_caps.get('duplex_support') %}
-                        <span class="badge bg-success ms-1">支持</span>
-                        {% endif %}
-                    </label>
-                    <select name="duplex" class="form-select" id="duplexSelect" spellcheck="false">
-                        <option value="1"> 单面打印</option>
-                        {% if printer_caps and printer_caps.get('duplex_support') %}
-                        <option value="2"> 长边翻转 (书本式)</option>
-                        <option value="3"> 短边翻转 (翻页式)</option>
+                        <option value="2">双面 · 长边</option>
+                        <option value="3">双面 · 短边</option>
                         {% endif %}
                     </select>
-                    {% if printer_caps %}
-                        {% if printer_caps.get('duplex_support') %}
-                        <div class="form-text text-success">
-                            <small> 支持双面打印
-                            {% if printer_caps.get('duplex_modes') %}
-                            - {{ printer_caps.get('duplex_modes')|join(', ') }}
-                            {% endif %}
-                            </small>
-                        </div>
-                        {% else %}
-                        <div class="form-text text-warning">
-                            <small>️ 打印机不支持双面打印，将使用单面模式</small>
-                        </div>
-                        {% endif %}
-                    {% endif %}
                 </div>
                 <div class="col-md-4 print-field">
                     <label class="form-label">纸张大小</label>
@@ -3967,14 +3626,13 @@ HTML = '''
                     </select>
                 </div>
                 <div class="col-12 print-file-area">
-                    <label class="form-label">选择文件（支持PDF/JPG/PNG/DOC/DOCX/PPT/PPTX/XLS/XLSX/TXT，支持多选和拖拽）</label>
+                    <label class="form-label" for="fileInput">选择文件</label>
                     
                     <!-- 拖拽上传区域 -->
-                    <div class="file-drop-area" id="fileDropArea">
-                        <div class="drop-icon"></div>
-                        <h5>拖拽文件到此处</h5>
-                        <p>或者 <strong>点击选择文件</strong></p>
-                        <p class="text-muted small">支持多个文件同时上传</p>
+                    <div class="file-drop-area" id="fileDropArea" role="button" tabindex="0">
+                        <svg class="drop-icon" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></svg>
+                        <h5>点击选择文件，或拖到这里</h5>
+                        <p class="text-muted small mb-0">可多选 · 支持 JPG、PNG、PDF、Word、Excel、PPT 和 TXT</p>
                         <input type="file" name="file" multiple class="form-control" id="fileInput" style="display: none;" spellcheck="false">
                     </div>
                     
@@ -3985,16 +3643,34 @@ HTML = '''
                     </div>
                 </div>
                 <div class="col-12 text-end print-submit-row">
-                    {% if printers %}
-                        <button type="submit" class="btn btn-primary px-4" id="printButton">上传并打印</button>
-                    {% else %}
-                        <button type="button" class="btn btn-secondary px-4" disabled title="无可用打印机">无法打印 - 请检查打印机</button>
-                    {% endif %}
+                    <button type="submit" class="btn btn-primary px-4" id="printButton" {% if not printers %}disabled{% endif %}>上传并打印</button>
+                </div>
+                <div class="col-12">
+                    <div id="printSubmitStatus" class="small text-muted" role="status" aria-live="polite"></div>
                 </div>
             </form>
 
+            <section class="card mb-4" aria-labelledby="systemPrintQueueTitle">
+                <div class="card-body">
+                    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
+                        <div>
+                            <h5 class="card-title mb-1" id="systemPrintQueueTitle">本页照片打印进度</h5>
+                            <div id="systemPrintQueueStatus" class="small text-muted" role="status" aria-live="polite">正在读取打印机状态…</div>
+                        </div>
+                        <button type="button" class="btn btn-outline-secondary btn-sm"
+                                onclick="refreshSystemPrintQueue(true)">刷新状态</button>
+                    </div>
+                    <div id="systemPrintQueueJobs" class="mt-3">
+                        <div class="small text-muted">正在读取…</div>
+                    </div>
+                    <small class="d-block text-muted mt-2">
+                        状态由 Windows 驱动提供，请以实际出纸为准。PDF、办公文档和文本仅显示提交结果。
+                    </small>
+                </div>
+            </section>
+
             <!-- 打印设置说明 -->
-            <div class="alert alert-info collapsible-help" data-collapse-key="print-help">
+            <div class="alert alert-info collapsible-help collapsed" data-collapse-key="print-help">
                 <div class="collapsible-help-header" role="button" tabindex="0" onclick="toggleHelpSection('print-help')" onkeydown="handleHelpToggleKey(event, 'print-help')">
                     <h6><i class="bi bi-info-circle"></i> 静默打印说明</h6>
                     <span class="collapsible-help-toggle"></span>
@@ -4003,14 +3679,11 @@ HTML = '''
                 <ul class="mb-0 small">
                     <li><strong>静默打印:</strong> 无需手动确认，文件会自动发送到选择的打印机</li>
                     <li><strong>PDF文件:</strong> 优先使用WPS、Office或Adobe Reader进行静默打印，自动选择最佳方案</li>
-                    <li><strong>️图片文件:</strong> 支持JPG、PNG格式，使用Windows图片查看器静默打印</li>
+                    <li><strong>图片文件:</strong> 发送到所选打印机，按打印机可打印区域等比例排版，并请求所选纸张和分辨率</li>
                     <li><strong>Office文档:</strong> 支持DOC/DOCX、XLS/XLSX、PPT/PPTX，使用Office应用程序或COM对象</li>
                     <li><strong>文本文件:</strong> 支持TXT格式，直接发送到打印机</li>
-                    <li><strong>️打印参数:</strong> 直接应用您设置的打印参数（双面、纸张、质量）到实际打印任务</li>
-                    <li><strong>老旧打印机兼容性:</strong> 已对2000年左右的部分老旧打印机进行测试，不支持TXT格式，支持PDF、JPG、PNG、DOC、DOCX、PPT、PPTX、XLS、XLSX格式。采用转换为BMP流方案和直接发送原始字节流方案。</li>
-                    <li><strong>主流打印机支持格式:</strong> PDF、JPG、PNG、DOC、DOCX、PPT、PPTX、XLS、XLSX、TXT</li>
-                    <li><strong>成功标识:</strong> 看到绿色表示打印任务已成功发送</li>
-                    <li><strong>备用方案:</strong> 如果主要方法失败，系统会自动尝试备用打印方案</li>
+                    <li><strong>打印参数:</strong> 图片打印会请求应用所选的纸张、分辨率和单双面设置；最终效果取决于打印驱动支持。PDF 和 Office 文件由各自的打印程序处理，部分参数可能不适用。</li>
+                    <li><strong>图片清晰度:</strong> 上传图片不会被服务压缩；原图像素不足或已模糊时，提高打印机分辨率不能恢复丢失的细节。</li>
                 </ul>
                 </div>
             </div>
@@ -4024,24 +3697,21 @@ HTML = '''
         </div>
         {% endif %}
         
-        <div class="alert alert-info collapsible-help" data-collapse-key="queue-help">
+        <div class="alert alert-info collapsible-help collapsed" data-collapse-key="queue-help">
             <div class="collapsible-help-header" role="button" tabindex="0" onclick="toggleHelpSection('queue-help')" onkeydown="handleHelpToggleKey(event, 'queue-help')">
                 <h6><i class="bi bi-lightbulb"></i> 队列管理功能</h6>
                 <span class="collapsible-help-toggle"></span>
             </div>
             <div class="collapsible-help-body">
             <ul class="mb-0 small">
-                <li><strong>️取消打印:</strong> 如果文件还未实际打印，点击删除按钮可取消打印</li>
-                <li><strong>自动清理:</strong> 上传的文件会在10分钟后自动清理，也可以点击删除按钮手动删除</li>
-                <li><strong>清空队列:</strong> 可以一键删除所有待打印文件，节省时间</li>
-                <li><strong>️文件预览:</strong> 打印前可以预览文件内容，确保正确性</li>
-                <li><strong>文件信息:</strong> 显示文件大小、类型和上传时间，便于管理</li>
-                <li><strong>使用建议:</strong> 打印前检查队列，删除不需要的文件可以节省纸张</li>
+                <li>照片交给 Windows 后即清理服务器副本，手机原图不受影响。</li>
+                <li>其他暂存文件满 10 分钟后由后台定期清理。清理文件不会取消打印。</li>
+                <li>需要取消时，请在电脑的 Windows 打印队列中选择对应的作业号。</li>
             </ul>
             </div>
         </div>
         
-        <div class="alert alert-warning collapsible-help" data-collapse-key="advanced-print-help">
+        <div class="alert alert-warning collapsible-help collapsed" data-collapse-key="advanced-print-help">
             <div class="collapsible-help-header" role="button" tabindex="0" onclick="toggleHelpSection('advanced-print-help')" onkeydown="handleHelpToggleKey(event, 'advanced-print-help')">
                 <h6><i class="bi bi-info-circle"></i> 高级打印功能提示</h6>
                 <span class="collapsible-help-toggle"></span>
@@ -4054,90 +3724,39 @@ HTML = '''
         </div>
         
         <div class="d-flex justify-content-between align-items-center mt-4">
-            <h4 class="mb-0">打印队列</h4>
-            {% if files %}
-            <button type="button" class="btn btn-outline-danger btn-sm" onclick="deleteAllFiles()" title="清空所有待打印文件">
-                ️ 清空队列
-            </button>
-            {% endif %}
+            <h4 class="mb-0">服务器暂存文件</h4>
+            <button type="button" id="clearUploads" class="btn btn-outline-danger btn-sm" onclick="deleteFile()" {% if not files %}hidden{% endif %}>清理全部</button>
         </div>
-        <div class="mobile-scroll-hint">手机上可左右滑动查看队列内容</div>
-        <div class="table-responsive mt-2">
-        <table class="table table-sm table-hover align-middle queue-table">
-            <thead class="table-light"><tr><th>文件名</th><th>大小</th><th>上传时间</th><th>操作</th></tr></thead>
-            <tbody>
-            {% for f in files %}
-                <tr>
-                    <td>
-                        <div class="d-flex align-items-center">
-                            <span class="file-type-badge file-type-{{f.extension}} me-2">{{f.extension}}</span>
-                            <div>
-                                <div class="file-name">{{f.name}}</div>
-                                {% if f.extension in ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'] %}
-                                    <small class="text-muted">办公文档</small>
-                                {% elif f.extension in ['jpg', 'jpeg', 'png', 'gif', 'bmp'] %}
-                                    <small class="text-muted">图片文件</small>
-                                {% elif f.extension == 'txt' %}
-                                    <small class="text-muted">文本文件</small>
-                                {% else %}
-                                    <small class="text-muted">其他文件</small>
-                                {% endif %}
-                            </div>
-                        </div>
-                    </td>
-                    <td class="text-muted">{{f.size}}</td>
-                    <td class="text-muted">{{f.time}}</td>
-                    <td>
-                        <div class="btn-group btn-group-sm" role="group">
-                            <a href="{{url_for('preview_file', filename=f.name)}}" target="_blank" class="btn btn-outline-primary btn-sm" title="预览文件">
-                                ️ 预览
-                            </a>
-                            <button type="button" class="btn btn-outline-danger btn-sm" 
-                                    data-queue-file="{{f.name}}"
-                                    onclick='deleteFile({{f.name|tojson}})' title="从队列中删除">
-                                ️ 删除
-                            </button>
-                        </div>
-                    </td>
-                </tr>
-            {% else %}
-                <tr>
-                    <td colspan="4">
-                        <div class="empty-queue">
-                            <div class="mb-3"></div>
-                            <h6 class="mb-2">队列为空</h6>
-                            <p class="mb-0">还没有待打印的文件，请先上传文件</p>
-                        </div>
-                    </td>
-                </tr>
-            {% endfor %}
-            </tbody>
-        </table>
+        <p class="small text-muted mt-2">照片提交成功后立即清理。其他文件满 10 分钟后定期清理，不影响 Windows 打印任务。</p>
+        <div id="uploadList">
+        {% for f in files %}
+            <div class="upload-entry">
+                <div><strong>{{f.name}}</strong><small>{{f.size_str}} · {{f.upload_time}}</small></div>
+                <div class="btn-group">
+                    <a class="btn btn-outline-primary btn-sm" href="{{url_for('preview_file', filename=f.name)}}" target="_blank" rel="noopener">预览</a>
+                    <button type="button" class="btn btn-outline-danger btn-sm" data-queue-file="{{f.name}}" onclick='deleteFile({{f.name|tojson}})'>清理</button>
+                </div>
+            </div>
+        {% else %}
+            <div class="text-muted small">暂无暂存文件</div>
+        {% endfor %}
         </div>
-        
-        {% if files %}
-        <div class="alert alert-info">
-            <small>
-                 当前队列中有 <strong>{{files|length}}</strong> 个文件 | 
-                ️ 点击删除按钮可以从队列中移除文件 | 
-                 文件会在10分钟后自动清理
-            </small>
-        </div>
-        {% endif %}
 
+        {% if logs %}
         <h4 class="mt-4">打印日志</h4>
         <ul class="list-group log-list mb-0">
             {% for l in logs %}
                 <li class="list-group-item">{{l}}</li>
             {% endfor %}
         </ul>
+        {% endif %}
     </div>
 
     <!-- 扫描管理内容 -->
     <div class="tab-content" id="scanTab">
         <div class="main-content">
             <!-- 扫描区域 -->
-            <div class="card mb-4" style="border-left: 4px solid #17a2b8;">
+            <div class="card mb-4" >
                 <div class="card-header bg-light">
                     <h5 class="mb-0"><i class="bi bi-upc-scan"></i>  扫描功能</h5>
                 </div>
@@ -4246,7 +3865,7 @@ HTML = '''
                             <li><strong>扫描仪检测:</strong> 自动检测WIA兼容的扫描仪和多功能一体机</li>
                             <li><strong>支持格式:</strong> 默认JPEG并自动压缩至约2MB以内；PNG为无损格式，文件较大</li>
                             <li><strong>自动设置:</strong> 默认150 DPI彩色扫描，双面ADF自动采集正反面</li>
-                            <li><strong>自动处理:</strong> 自动识别页面方向转正、矫正倾斜、裁剪灰底并校正为A4比例</li>
+                            <li><strong>自动处理:</strong> 保留原始方向，裁剪灰底并按 A4 比例排版</li>
                             <li><strong>自动保存:</strong> 扫描完成的文件会保存在【扫描文件】区域，支持预览、下载、打印、批量下载和删除</li>
                             <li><strong>自动清理:</strong> 在托盘图标右键菜单「扫描文件清理」中设置保留时长（默认1周），后台按策略自动清理</li>
                             <li><strong>兼容性:</strong> 兼容大多数品牌的扫描仪，如Canon、HP、Epson等</li>
@@ -4257,7 +3876,7 @@ HTML = '''
             </div>
             
             <!-- 扫描文件管理区域 -->
-            <div class="card mb-4" style="border-left: 4px solid #28a745;">
+            <div class="card mb-4" >
                 <div class="card-header bg-light d-flex justify-content-between align-items-center">
                     <h5 class="mb-0"><i class="bi bi-folder-fill"></i>  扫描文件管理</h5>
                     <div class="btn-group btn-group-sm">
@@ -4265,7 +3884,7 @@ HTML = '''
                              刷新
                         </button>
                         <button type="button" class="btn btn-outline-danger" onclick="clearAllScannedFiles()" title="清空所有扫描文件">
-                             清空队列
+                             清空扫描文件
                         </button>
                     </div>
                 </div>
@@ -4278,16 +3897,7 @@ HTML = '''
                         </div>
                     </div>
                     
-                    <!-- 文件操作提示 -->
-                    <div class="alert alert-success mt-3">
-                        <h6><i class="bi bi-info-circle"></i> 文件操作说明</h6>
-                        <ul class="mb-0 small">
-                            <li><strong>️ 预览:</strong> 点击图片文件可直接预览，PDF等文件需下载后查看</li>
-                            <li><strong> 下载:</strong> 点击下载按钮将文件保存到本地</li>
-                            <li><strong>️ 打印:</strong> 直接将扫描文件发送到打印机</li>
-                            <li><strong>️ 删除:</strong> 不需要的文件可以删除以节省空间</li>
-                        </ul>
-                    </div>
+                    <p class="small text-muted mt-3 mb-0">下载后服务器将清理对应的扫描文件，请及时保存到设备。</p>
                 </div>
             </div>
         </div>
@@ -4440,8 +4050,16 @@ function refreshPrinterInfo() {
     fetch('/api/printer_info?printer=' + encodeURIComponent(selectedPrinter))
         .then(r => r.json())
         .then(data => {
-            if (!data.success) return;
+            if (!data.success || printerSelect.value !== selectedPrinter) return;
             const caps = data.capabilities || {};
+            const duplex = document.getElementById('duplexSelect');
+            const previous = duplex.value;
+            duplex.options.length = 1;
+            if (caps.duplex_support) {
+                duplex.add(new Option('双面 · 长边', '2'));
+                duplex.add(new Option('双面 · 短边', '3'));
+                duplex.value = previous;
+            }
             // 填充纸张
             if (paperSelect) {
                 const prev = paperSelect.value;
@@ -4482,6 +4100,7 @@ function refreshPrinterInfo() {
                         opt.textContent = r;
                         qualitySelect.appendChild(opt);
                     });
+                    if (caps.resolutions.includes('600x600')) qualitySelect.value = '600x600';
                 } else {
                     const opt = document.createElement('option');
                     opt.value = '600x600';
@@ -4500,7 +4119,6 @@ document.addEventListener('DOMContentLoaded', function() {
     restoreHelpSections();
 
     const uploadForm = document.querySelector('form[enctype="multipart/form-data"]');
-    const printButton = document.getElementById('printButton');
     const copiesSelect = document.getElementById('copiesSelect');
     const copiesCustomWrap = document.getElementById('copiesCustomWrap');
     const copiesCustomInput = document.getElementById('copiesCustomInput');
@@ -4536,7 +4154,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     alert('请输入有效的自定义份数，至少为 1');
                     return false;
                 }
-                copiesField.value = String(customCopies);
+
             }
             
             // 检查是否选择了有效的打印机
@@ -4552,18 +4170,6 @@ document.addEventListener('DOMContentLoaded', function() {
                 e.preventDefault();
                 alert('请选择要打印的文件！\\n\\n您可以：\\n1. 点击拖拽区域选择文件\\n2. 直接拖拽文件到上传区域');
                 return false;
-            }
-            
-            // 显示加载状态
-            if (printButton) {
-                printButton.disabled = true;
-                printButton.innerHTML = ' 处理中...';
-                
-                // 5秒后恢复按钮状态（防止页面未刷新）
-                setTimeout(() => {
-                    printButton.disabled = false;
-                    printButton.innerHTML = '上传并打印';
-                }, 5000);
             }
             
             return true;
@@ -4588,6 +4194,7 @@ function refreshPrinterList() {
             if (data.success) {
                 // 清空当前选项
                 printerSelect.innerHTML = '';
+                document.getElementById('printButton').disabled = !data.printers || !data.printers.length;
                 
                 if (data.printers && data.printers.length > 0) {
                     // 添加新的打印机选项
@@ -4606,7 +4213,7 @@ function refreshPrinterList() {
                     });
                     
                     // 显示成功消息
-                    alert(data.message);
+                    showAlert('success', data.message);
 
                     // 刷新当前选中打印机的能力（纸张/分辨率）
                     refreshPrinterInfo();
@@ -4680,6 +4287,8 @@ function switchTab(tabName) {
         }
     }
     
+    printTabBtn.setAttribute('aria-pressed', String(tabName === 'print'));
+    scanTabBtn.setAttribute('aria-pressed', String(tabName === 'scan'));
     // 保存当前标签页到localStorage
     try {
         localStorage.setItem('currentTab', tabName);
@@ -4706,6 +4315,7 @@ function setHelpSectionState(sectionKey, isExpanded) {
     const section = document.querySelector('[data-collapse-key="' + sectionKey + '"]');
     if (!section) return;
 
+    section.querySelector('.collapsible-help-header').setAttribute('aria-expanded', String(isExpanded));
     if (isExpanded) {
         section.classList.remove('collapsed');
     } else {
@@ -4736,13 +4346,10 @@ function restoreHelpSections() {
     const helpSections = document.querySelectorAll('[data-collapse-key]');
     helpSections.forEach(section => {
         const sectionKey = section.getAttribute('data-collapse-key');
-        // 扫描说明默认折叠（用户要求），其它说明默认展开
-        let isExpanded = sectionKey !== 'scan-help';
+        let isExpanded = false;
         try {
             const savedState = localStorage.getItem('helpSectionState:' + sectionKey);
-            if (savedState === 'collapsed') {
-                isExpanded = false;
-            }
+            isExpanded = savedState === 'expanded';
         } catch (e) {
             // 忽略localStorage错误，使用上面的默认值
         }
@@ -4982,7 +4589,7 @@ document.addEventListener('DOMContentLoaded', function() {
     restoreLastTab();
     
     const printerSelect = document.getElementById('printerSelect');
-    if (printerSelect && printerSelect.value) {
+    if (printerSelect) {
         refreshPrinterInfo();
         printerSelect.addEventListener('change', refreshPrinterInfo);
     }
@@ -4991,9 +4598,149 @@ document.addEventListener('DOMContentLoaded', function() {
     
     // 初始化拖拽文件功能
     initFileDragDrop();
+
+    // 打印收据只跟踪本页提交的作业。
+    initPrintSubmissionProgress();
+    refreshSystemPrintQueue();
+    window.setInterval(() => refreshSystemPrintQueue(false), 2000);
     
     // 注意：不在这里初始化扫描功能，而是在切换到扫描标签时才初始化
 });
+
+const printReceipts = new Map();
+let pollingReceipts = false;
+let receiptTokens = [];
+try {
+    const saved = JSON.parse(sessionStorage.getItem('photoReceipts') || '[]');
+    if (Array.isArray(saved)) receiptTokens = saved.slice(-100);
+} catch (_) {}
+
+function renderReceipts() {
+    const status = document.getElementById('systemPrintQueueStatus');
+    const list = document.getElementById('systemPrintQueueJobs');
+    const jobs = Array.from(printReceipts.values()).reverse();
+    const active = jobs.filter(job => !job.done).length;
+    status.textContent = active ? active + ' 个任务正在跟踪 · 自动刷新' :
+        (jobs.length ? '最近 15 分钟的照片任务' : '提交照片后，可在这里查看进度');
+    list.textContent = '';
+    jobs.forEach(job => {
+        const row = document.createElement('div');
+        row.className = 'receipt' + (job.done ? ' done' : '');
+        const name = document.createElement('strong');
+        name.textContent = job.document;
+        const detail = document.createElement('span');
+        detail.textContent = job.printer + ' · #' + job.job_id + ' · ' + job.description;
+        row.appendChild(name);
+        row.appendChild(detail);
+        list.appendChild(row);
+    });
+}
+
+async function refreshSystemPrintQueue(manual) {
+    if (pollingReceipts) return;
+    if (!receiptTokens.length) { renderReceipts(); return; }
+    if (!manual && document.hidden) return;
+    if (!manual && receiptTokens.every(t => printReceipts.has(t) && printReceipts.get(t).done)) return;
+    pollingReceipts = true;
+    const tokens = receiptTokens.slice();
+    try {
+        const query = tokens.map(t => 'token=' + encodeURIComponent(t)).join('&');
+        const response = await fetch('/api/print_tasks?' + query, {cache: 'no-store'});
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const data = await response.json();
+        const notices = [];
+        data.tasks.forEach(job => {
+            const previous = printReceipts.get(job.token);
+            if (previous && previous.description !== job.description) {
+                notices.push('#' + job.job_id + ' · ' + job.description);
+            }
+            printReceipts.set(job.token, job);
+        });
+        const returned = new Set(data.tasks.map(job => job.token));
+        tokens.filter(t => !returned.has(t)).forEach(t => {
+            const previous = printReceipts.get(t);
+            if (previous && !previous.done) {
+                previous.done = true;
+                previous.description = '跟踪已结束，请核对实际出纸';
+            } else printReceipts.delete(t);
+        });
+        receiptTokens = receiptTokens.filter(t => !tokens.includes(t) || returned.has(t));
+        renderReceipts();
+        if (notices.length) showAlert('info', notices.slice(0, 3).join('；'));
+    } catch (_) {
+        document.getElementById('systemPrintQueueStatus').textContent = '暂时无法更新进度，请检查网络';
+    } finally {
+        pollingReceipts = false;
+    }
+}
+
+function initPrintSubmissionProgress() {
+    const form = document.getElementById('printForm');
+    const button = document.getElementById('printButton');
+    const status = document.getElementById('printSubmitStatus');
+    const input = document.getElementById('fileInput');
+    if (!form || !button || !status || !window.XMLHttpRequest) return;
+    form.addEventListener('submit', function(event) {
+        if (event.defaultPrevented) return;
+        event.preventDefault();
+        if (button.disabled) return;
+        const payload = new FormData(form);
+        const submittedCount = payload.getAll('file').length;
+        const controls = Array.from(form.elements).filter(field => !field.disabled);
+        controls.forEach(field => field.disabled = true);
+        form.setAttribute('aria-busy', 'true');
+        button.textContent = '正在提交…';
+        status.textContent = '正在上传文件…';
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', form.getAttribute('action') || window.location.pathname, true);
+        xhr.setRequestHeader('Accept', 'application/json');
+        xhr.responseType = 'json';
+        xhr.upload.onprogress = event => {
+            if (event.lengthComputable) status.textContent = '正在上传：' + Math.round(event.loaded * 100 / event.total) + '%';
+        };
+        xhr.upload.onload = () => status.textContent = '已上传，正在提交给打印机…';
+        xhr.onerror = xhr.onabort = () => {
+            status.textContent = '连接已中断，结果未知。请核对打印队列后再决定是否重印。';
+        };
+        xhr.onload = () => {
+            const data = xhr.response;
+            if (!data || !Array.isArray(data.messages)) {
+                status.textContent = xhr.status === 413 ? '文件总大小超过服务器限制，请分批上传。' : '未能确认提交结果，请先核对打印队列。';
+                return;
+            }
+            status.textContent = '';
+            data.messages.forEach(([category, message]) => {
+                const line = document.createElement('div');
+                line.className = category === 'success' ? 'text-success' : 'text-danger';
+                line.textContent = message;
+                status.appendChild(line);
+            });
+            if (submittedCount > 0 && data.count === submittedCount) {
+                input.dispatchEvent(new Event('submitted'));
+            } else if (data.count > 0) {
+                const reminder = document.createElement('div');
+                reminder.className = 'text-warning';
+                reminder.textContent = '部分文件已提交；文件仍留在选择列表。重试前请移除已成功的文件，避免重复打印。';
+                status.appendChild(reminder);
+            }
+            data.tasks.forEach(job => {
+                receiptTokens.push(job.token);
+                printReceipts.set(job.token, job);
+            });
+            receiptTokens = receiptTokens.slice(-100);
+            try { sessionStorage.setItem('photoReceipts', JSON.stringify(receiptTokens)); } catch (_) {}
+            renderReceipts();
+            refreshSystemPrintQueue(true);
+            refreshUploads();
+        };
+        xhr.onloadend = () => {
+            controls.forEach(field => field.disabled = false);
+            form.removeAttribute('aria-busy');
+            button.textContent = '上传并打印';
+        };
+        xhr.send(payload);
+    });
+}
 
 // 拖拽文件功能
 function initFileDragDrop() {
@@ -5005,6 +4752,22 @@ function initFileDragDrop() {
     if (!dropArea || !fileInput) return;
     
     let currentFiles = [];
+    dropArea.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            fileInput.click();
+        }
+    });
+    fileInput.addEventListener('submitted', () => {
+        currentFiles.forEach(file => {
+            if (file._previewUrl) URL.revokeObjectURL(file._previewUrl);
+            if (file._revokeTimer) clearTimeout(file._revokeTimer);
+        });
+        currentFiles = [];
+        fileInput.value = '';
+        selectedFiles.textContent = '';
+        updateFileList();
+    });
     
     // 支持的文件类型
     const allowedTypes = ['pdf', 'jpg', 'jpeg', 'png', 'txt', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx'];
@@ -5058,15 +4821,14 @@ function initFileDragDrop() {
     
     function highlight() {
         dropArea.classList.add('drag-over');
-        dropArea.querySelector('.drop-icon').textContent = '';
     }
     
     function unhighlight() {
         dropArea.classList.remove('drag-over');
-        dropArea.querySelector('.drop-icon').textContent = '';
     }
     
     function handleDrop(e) {
+        if (fileInput.disabled) return;
         const dt = e.dataTransfer;
         const files = Array.from(dt.files);
         addFiles(files);
@@ -5367,62 +5129,38 @@ function initFileDragDrop() {
     });
 }
 
-// 删除队列中的文件
-function deleteFile(filename) {
-    if (confirm(`确定要从队列中删除文件 "${filename}" 吗？\\n\\n删除后无法恢复，如果需要打印需要重新上传。`)) {
-        // 显示删除中状态
-        const deleteButtons = Array.from(
-            document.querySelectorAll('button[data-queue-file]'))
-            .filter(button => button.getAttribute('data-queue-file') === filename);
-        deleteButtons.forEach(btn => {
-            btn.disabled = true;
-            btn.innerHTML = ' 删除中...';
+async function refreshUploads() {
+    const list = document.getElementById('uploadList');
+    try {
+        const response = await fetch('/api/uploads', {cache:'no-store'});
+        const {files} = await response.json();
+        list.textContent = files.length ? '' : '暂无暂存文件';
+        document.getElementById('clearUploads').hidden = !files.length;
+        files.forEach(file => {
+            const row = document.createElement('div');
+            row.className = 'upload-entry';
+            row.innerHTML = '<div><strong></strong><small></small></div><div class="btn-group"><a class="btn btn-outline-primary btn-sm" target="_blank" rel="noopener">预览</a><button type="button" class="btn btn-outline-danger btn-sm">清理</button></div>';
+            row.querySelector('strong').textContent = file.name;
+            row.querySelector('small').textContent = file.size_str + ' · ' + file.upload_time;
+            row.querySelector('a').href = '/preview/' + encodeURIComponent(file.name);
+            row.querySelector('button').onclick = () => deleteFile(file.name);
+            list.appendChild(row);
         });
-        
-        // 发送删除请求
-        fetch('/api/delete_file', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                filename: filename
-            })
-        })
-        .then(response => response.json())
-        .then(data => {
-            if (data.success) {
-                // 删除成功，刷新页面或移除表格行
-                const row = deleteButtons.length ? deleteButtons[0].closest('tr') : null;
-                if (row) {
-                    row.style.backgroundColor = '#f8f9fa';
-                    row.style.opacity = '0.5';
-                    setTimeout(() => {
-                        location.reload(); // 刷新页面以更新队列
-                    }, 500);
-                }
-                
-                // 显示成功消息
-                showAlert('success', ` 文件 "${filename}" 已从队列中删除`);
-            } else {
-                showAlert('danger', ` 删除失败: ${data.error}`);
-                // 恢复按钮状态
-                deleteButtons.forEach(btn => {
-                    btn.disabled = false;
-                    btn.innerHTML = '️ 删除';
-                });
-            }
-        })
-        .catch(error => {
-            console.error('删除文件时发生错误:', error);
-            showAlert('danger', ` 删除文件时发生网络错误: ${error.message || error}`);
-            // 恢复按钮状态
-            deleteButtons.forEach(btn => {
-                btn.disabled = false;
-                btn.innerHTML = '️ 删除';
-            });
+    } catch (_) { showAlert('warning', '暂存列表更新失败，请刷新页面'); }
+}
+
+async function deleteFile(filename) {
+    const title = filename ? '“' + filename + '”' : '服务器上所有用户的上传文件';
+    if (!confirm('确定清理' + title + '？清理后无法恢复，已提交的打印任务会继续。')) return;
+    try {
+        const response = await fetch(filename ? '/api/delete_file' : '/api/delete_all_files', {
+            method: 'POST', headers: {'Content-Type':'application/json'},
+            body: JSON.stringify({filename})
         });
-    }
+        const data = await response.json();
+        showAlert(data.success ? 'success' : 'danger', data.message || data.error);
+        refreshUploads();
+    } catch (_) { showAlert('warning', '无法确认清理结果，请刷新页面'); }
 }
 
 // 显示提示消息
@@ -5434,14 +5172,14 @@ function showAlert(type, message) {
     alertDiv.style.top = '12px';
     alertDiv.style.right = '12px';
     alertDiv.style.zIndex = '9999';
-    alertDiv.style.maxWidth = 'calc(100vw - 24px)';
+    alertDiv.style.maxWidth = 'min(420px, calc(100vw - 24px))';
     alertDiv.style.whiteSpace = 'pre-wrap';
     alertDiv.appendChild(document.createTextNode(String(message)));
     const closeButton = document.createElement('button');
     closeButton.type = 'button';
     closeButton.className = 'btn-close';
     closeButton.setAttribute('aria-label', 'Close');
-    closeButton.textContent = '×';
+    closeButton.style.flexShrink = '0';
     closeButton.addEventListener('click', () => alertDiv.remove());
     alertDiv.appendChild(closeButton);
     
@@ -5453,43 +5191,6 @@ function showAlert(type, message) {
             alertDiv.remove();
         }
     }, 3000);
-}
-
-// 批量删除功能
-function deleteAllFiles() {
-    const fileRows = document.querySelectorAll('table tbody tr');
-    const fileCount = fileRows.length;
-    
-    // 排除空队列的情况
-    const emptyRow = document.querySelector('table tbody tr td[colspan]');
-    if (emptyRow) {
-        showAlert('info', '队列为空，没有文件需要删除');
-        return;
-    }
-    
-    if (confirm(`确定要删除队列中的所有 ${fileCount} 个文件吗？\\n\\n删除后无法恢复！`)) {
-        fetch('/api/delete_all_files', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        })
-        .then(response => response.json())
-        .then(data => {
-            if (data.success) {
-                showAlert('success', ` 已删除 ${data.count} 个文件`);
-                setTimeout(() => {
-                    location.reload();
-                }, 1000);
-            } else {
-                showAlert('danger', ` 批量删除失败: ${data.error}`);
-            }
-        })
-        .catch(error => {
-            console.error('批量删除时发生错误:', error);
-            showAlert('danger', ` 批量删除时发生网络错误: ${error.message || error}`);
-        });
-    }
 }
 
 // 清空所有扫描文件
@@ -5619,7 +5320,6 @@ function displayScannedFiles(files) {
                         <button type="button" class="btn btn-success" data-batch-download="${escapeAttr(batch)}">下载本批 (ZIP)</button>
                     </div>
                 </div>
-                <div class="mobile-scroll-hint">手机上可左右滑动查看完整文件信息</div>
                 <div class="table-responsive">
                     <table class="table table-hover mb-0">
                         <thead class="table-light">
@@ -6234,6 +5934,8 @@ def format_file_size(size_bytes):
 
 def print_file_with_settings(filepath, printer_name, copies=1, duplex=1, papersize='A4', quality='normal'):
     """使用获取到的真实打印设置进行打印"""
+    if os.path.splitext(filepath)[1].lower() in ('.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tif', '.tiff'):
+        return print_photo(filepath, printer_name, copies, duplex, papersize, quality)
     # 保存原始打印机双面设置（如果需要临时修改）
     saved_duplex = None
     
@@ -6293,8 +5995,7 @@ def print_file_with_settings(filepath, printer_name, copies=1, duplex=1, papersi
                 print(f"原生打印失败: {e}")
                 return False
 
-        # 仅对 PDF、TXT、图片尝试原生打印，Office 文件暂不支持
-        if file_ext in ['.pdf', '.txt', '.jpg', '.jpeg', '.png', '.bmp', '.gif']:
+        if file_ext in ['.pdf', '.txt']:
             if try_native_print():
                 print("打印成功")
                 return True
@@ -6304,8 +6005,6 @@ def print_file_with_settings(filepath, printer_name, copies=1, duplex=1, papersi
         # 其它类型或原生打印失败，回退原有逻辑
         if file_ext == '.pdf':
             return print_pdf_with_settings(filepath, printer_name, copies, duplex, papersize, quality)
-        elif file_ext in ['.jpg', '.jpeg', '.png', '.bmp', '.gif']:
-            return print_image_silent(filepath, printer_name, copies)
         elif file_ext in ['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx']:
             return print_office_silent(filepath, printer_name, copies)
         elif file_ext == '.txt':
@@ -7205,31 +6904,6 @@ if errorlevel 1 (
         print(f"创建批处理文件失败: {e}")
         return None
 
-def print_image_silent(filepath, printer_name, copies=1):
-    """专门用于图片文件的静默打印 - 使用Windows画图程序"""
-    try:
-        for i in range(copies):
-            try:
-                # 使用 Windows 自带画图程序 (mspaint.exe) 打印图片
-                # /p 参数表示直接打印到默认打印机
-                result = subprocess.run(
-                    ['mspaint.exe', '/p', filepath],
-                    capture_output=True,
-                    timeout=30
-                )
-                if result.returncode != 0:
-                    print(f"图片打印第{i+1}份失败，返回码: {result.returncode}")
-                time.sleep(2)
-            except subprocess.TimeoutExpired:
-                print(f"图片打印第{i+1}份超时")
-                return False, f"图片打印超时"
-            except Exception as e:
-                print(f"图片打印异常: {e}")
-                return False, f"图片打印异常: {e}"
-        
-        return True, f"图片已发送到打印机 ({copies}份)"
-    except Exception as e:
-        return False, f"图片打印失败: {e}"
 def print_office_silent(filepath, printer_name, copies=1):
     """简化的Office文档打印 - 使用最可靠的通用方案
     
@@ -8959,8 +8633,8 @@ def get_printer_info_api():
     """API端点：获取指定打印机的信息"""
     try:
         printer_name = request.args.get('printer')
-        if not printer_name:
-            return jsonify({'success': False, 'error': '未指定打印机名称'})
+        if printer_name not in PRINTERS:
+            return jsonify({'success': False, 'error': '未找到打印机'}), 400
         
         capabilities = get_printer_capabilities(printer_name)
         return jsonify({
@@ -9005,129 +8679,31 @@ def delete_file_api():
             print(f"文件不存在: {filepath}")
             return jsonify({'success': False, 'error': '文件不存在或已被删除'})
         
-        # 尝试取消相关的打印任务（在删除文件之前）
-        cancel_result = {'cancelled': [], 'skipped': [], 'total_found': 0}
-        try:
-            print(f" 检查是否有相关的打印任务需要取消...")
-            
-            # 默认不取消正在打印的任务，除非用户显式要求
-            force_cancel = request.get_json().get('force_cancel_active', False) if request.get_json() else False
-            
-            cancel_result = cancel_print_jobs_by_document(filename, cancel_active=force_cancel)
-            
-            cancelled_count = len(cancel_result['cancelled'])
-            skipped_count = len(cancel_result['skipped'])
-            
-            if cancelled_count > 0:
-                print(f" 已取消 {cancelled_count} 个打印任务")
-            if skipped_count > 0:
-                print(f"[SKIP] 跳过 {skipped_count} 个任务（正在打印或已完成）")
-            if cancel_result['total_found'] == 0:
-                print(f" 未找到相关的打印任务")
-                
-        except Exception as cancel_error:
-            print(f"️ 取消打印任务失败: {cancel_error}")
-        
-        # 删除文件
-        os.remove(filepath)
-        print(f"文件删除成功: {filepath}")
-        
-        # 记录删除日志
-        try:
-            client_ip = request.remote_addr or '未知IP'
-            cancelled_count = len(cancel_result['cancelled'])
-            cancelled_info = f", 取消了 {cancelled_count} 个打印任务" if cancelled_count > 0 else ""
-            log_message = f"{datetime.now()} 客户端: {client_ip} 删除文件: {filename}{cancelled_info}"
-            log_file_write(log_message + "\n")
-            print(f"日志记录成功: {log_message}")
-        except Exception as log_error:
-            print(f"日志记录失败: {log_error}")
-            # 即使日志记录失败，也继续返回成功
-        
-        # 返回结果，包含详细的打印任务信息
-        response_message = f'文件 {filename} 已删除'
-        
-        cancelled_count = len(cancel_result['cancelled'])
-        skipped_count = len(cancel_result['skipped'])
-        
-        if cancelled_count > 0:
-            response_message += f'，取消了 {cancelled_count} 个打印任务'
-        if skipped_count > 0:
-            response_message += f'，跳过了 {skipped_count} 个任务（正在执行或已完成）'
-        
-        return jsonify({
-            'success': True,
-            'message': response_message,
-            'print_queue_result': {
-                'cancelled_jobs': cancelled_count,
-                'skipped_jobs': skipped_count,
-                'total_found': cancel_result['total_found'],
-                'cancelled_details': cancel_result['cancelled'],
-                'skipped_details': cancel_result['skipped']
-            }
-        })
-        
-    except Exception as e:
-        print(f"删除文件API发生异常: {e}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({
-            'success': False,
-            'error': f'服务器错误: {str(e)}'
-        })
+        with DEVICE_LOCK:
+            if DEVICE_STATUS['is_printing']:
+                return jsonify(success=False, error='正在提交打印任务，请稍后再试'), 409
+            os.remove(filepath)
+        return jsonify(success=True, message=f'已清理暂存文件 {filename}')
+    except OSError as exc:
+        return jsonify(success=False, error=str(exc)), 409
+
 
 @app.route('/api/delete_all_files', methods=['POST'])
 def delete_all_files_api():
-    """API端点：清空队列中的所有文件"""
-    try:
-        files = os.listdir(UPLOAD_FOLDER)
-        deleted_count = 0
-        
-        # 首先尝试清空所有打印机队列
-        cleared_jobs = 0
-        try:
-            print(f"️ 正在清空所有打印机队列...")
-            cleared_jobs = clear_all_print_queues()
-            if cleared_jobs > 0:
-                print(f" 已清空 {cleared_jobs} 个打印任务")
-            else:
-                print(f" 打印队列为空或无法访问")
-        except Exception as clear_error:
-            print(f"️ 清空打印队列失败: {clear_error}")
-        
-        # 然后删除所有文件
-        for filename in files:
-            try:
-                filepath = safe_child_path(UPLOAD_FOLDER, filename)
-                if filepath and os.path.isfile(filepath):
-                    os.remove(filepath)
-                    deleted_count += 1
-            except Exception as e:
-                print(f"删除文件 {filename} 时出错: {e}")
-        
-        # 记录删除日志
-        client_ip = request.remote_addr or '未知IP'
-        queue_info = f", 清空了 {cleared_jobs} 个打印任务" if cleared_jobs > 0 else ""
-        log_message = f"{datetime.now()} 客户端: {client_ip} 清空队列: 删除了 {deleted_count} 个文件{queue_info}"
-        log_file_write(log_message + "\n")
-        
-        # 构建响应消息
-        response_message = f'已删除 {deleted_count} 个文件'
-        if cleared_jobs > 0:
-            response_message += f'，清空了 {cleared_jobs} 个打印任务'
-        
-        return jsonify({
-            'success': True,
-            'count': deleted_count,
-            'cleared_jobs': cleared_jobs,
-            'message': response_message
-        })
-        
-    except Exception as e:
-        return jsonify({
-            'success': False,
-            'error': str(e)
-        })
+    """仅清理暂存目录；不要操作其他用户的 Windows 队列。"""
+    count = 0
+    with DEVICE_LOCK:
+        if DEVICE_STATUS['is_printing']:
+            return jsonify(success=False, error='正在提交打印任务，请稍后再试'), 409
+        for filename in os.listdir(UPLOAD_FOLDER):
+            path = safe_child_path(UPLOAD_FOLDER, filename)
+            if path and os.path.isfile(path):
+                try:
+                    os.remove(path)
+                    count += 1
+                except OSError:
+                    continue
+    return jsonify(success=True, count=count, message=f'已清理 {count} 个暂存文件')
 
 @app.route('/api/refresh_printers')
 def refresh_printers_api():
@@ -9178,24 +8754,6 @@ def get_device_status():
     global DEVICE_STATUS
     
     current_time = time.time()
-    
-    # 检查超时状态并自动重置 - 打印极短超时（30秒）
-    if DEVICE_STATUS['is_printing'] and DEVICE_STATUS['print_start_time']:
-        if current_time - DEVICE_STATUS['print_start_time'] > 30:  # 30秒超时
-            print("[TIMEOUT] 打印任务超时（30秒），重置状态")
-            DEVICE_STATUS['is_printing'] = False
-            DEVICE_STATUS['print_start_time'] = None
-            DEVICE_STATUS['print_client'] = ''
-    
-    if DEVICE_STATUS['is_scanning'] and DEVICE_STATUS['scan_start_time']:
-        if current_time - DEVICE_STATUS['scan_start_time'] > 60:  # 60秒超时
-            print("[TIMEOUT] 扫描任务超时（60秒），重置状态")
-            scan_event('TIMEOUT', reason='扫描超过60秒未结束，强制重置状态',
-                       client=DEVICE_STATUS.get('scan_client', ''), elapsed=60,
-                       pages_done='未知(流程已超时)')
-            DEVICE_STATUS['is_scanning'] = False
-            DEVICE_STATUS['scan_start_time'] = None
-            DEVICE_STATUS['scan_client'] = ''
     
     # 计算运行时间
     print_duration = 0
@@ -9249,10 +8807,8 @@ def scan_document():
         
         print(f" 收到扫描请求: 扫描仪={scanner_name}, 格式={scan_format}, 客户端={client_info}")
         
-        # 设置扫描状态
-        DEVICE_STATUS['is_scanning'] = True
-        DEVICE_STATUS['scan_start_time'] = time.time()
-        DEVICE_STATUS['scan_client'] = client_info
+        if not claim_device('scan', client_info):
+            return jsonify(success=False, error='设备忙，请稍后再试'), 409
         scan_event('STATE_BUSY', reason='scan_document置位is_scanning',
                    client=client_info, duplex=duplex, fmt=scan_format)
 
@@ -9265,9 +8821,7 @@ def scan_document():
                        client=client_info,
                        elapsed=(round(time.time() - DEVICE_STATUS['scan_start_time'], 1)
                                 if DEVICE_STATUS.get('scan_start_time') else 0))
-            DEVICE_STATUS['is_scanning'] = False
-            DEVICE_STATUS['scan_start_time'] = None
-            DEVICE_STATUS['scan_client'] = ''
+            release_device('scan')
         
         if success:
             print(f" 扫描成功: {message}")
@@ -9508,7 +9062,15 @@ def print_scanned_file(filename):
         print(f"️ 收到扫描文件打印请求: {filename} -> {printer_name}, 客户端: {client_info}")
         
         # 执行打印
-        success = print_file_with_settings(file_path, printer_name, copies)
+        if printer_name not in PRINTERS or not 1 <= copies <= 9999:
+            return jsonify(success=False, error='打印机或份数无效'), 400
+        if not claim_device('print', client_info):
+            return jsonify(success=False, error='设备忙，请稍后再试'), 409
+        try:
+            result = print_file_with_settings(file_path, printer_name, copies)
+        finally:
+            release_device('print')
+        success = result[0] if isinstance(result, tuple) else result
         
         if success:
             message = f"扫描文件 {filename} 已发送到打印机 {printer_name}"
@@ -9522,7 +9084,7 @@ def print_scanned_file(filename):
                 'message': message
             })
         else:
-            error_msg = f"扫描文件 {filename} 打印失败"
+            error_msg = result[1] if isinstance(result, tuple) else f"扫描文件 {filename} 打印失败"
             print(f" {error_msg}")
             return jsonify({
                 'success': False,
@@ -9623,86 +9185,31 @@ def clear_all_scanned_files():
             'error': error_msg
         }), 500
 
-@app.route('/api/print_queue', methods=['GET'])
+@app.route('/api/print_queue')
 def get_print_queue_api():
-    """API端点：获取打印队列状态"""
+    printer = request.args.get('printer')
+    if printer and printer not in PRINTERS:
+        return jsonify(success=False, error='未找到打印机'), 400
     try:
-        printer_name = request.args.get('printer')
-        jobs = get_print_queue_jobs(printer_name)
-        
-        return jsonify({
-            'success': True,
-            'jobs': jobs,
-            'count': len(jobs)
-        })
-    except Exception as e:
-        return jsonify({
-            'success': False,
-            'error': str(e)
-        })
+        jobs = [job for name in ([printer] if printer else PRINTERS) for job in read_queue(name)]
+        for job in jobs:
+            job['status_description'] = describe(job['status'])
+            job['actively_printing'] = bool(job['status'] & 0x10)
+        return jsonify(success=True, jobs=jobs, count=len(jobs))
+    except Exception as exc:
+        return jsonify(success=False, error=str(exc)), 503
 
-@app.route('/api/clear_print_queue', methods=['POST'])
-def clear_print_queue_api():
-    """API端点：清空打印队列"""
-    global DEVICE_STATUS
-    
-    try:
-        data = request.get_json() or {}
-        printer_name = data.get('printer')
-        
-        if printer_name:
-            # 清空指定打印机的队列
-            jobs = get_print_queue_jobs(printer_name)
-            cleared_count = 0
-            for job in jobs:
-                try:
-                    import win32print
-                    printer_handle = win32print.OpenPrinter(printer_name)
-                    win32print.SetJob(printer_handle, job['job_id'], 0, None, win32print.JOB_CONTROL_CANCEL)
-                    win32print.ClosePrinter(printer_handle)
-                    cleared_count += 1
-                except Exception as e:
-                    print(f"取消任务失败: {e}")
-            
-            message = f'已清空打印机 {printer_name} 的 {cleared_count} 个任务'
-        else:
-            # 清空所有打印机的队列
-            cleared_count = clear_all_print_queues()
-            message = f'已清空所有打印机的 {cleared_count} 个任务'
-        
-        # 如果成功清空了任何打印任务，重置全局打印状态并释放WIA设备
-        if cleared_count > 0 and DEVICE_STATUS['is_printing']:
-            print("[RESET] 重置打印设备状态（API清空打印队列）")
-            DEVICE_STATUS['is_printing'] = False
-            DEVICE_STATUS['print_start_time'] = None
-            DEVICE_STATUS['print_client'] = ''
-            
-            # 重启WIA服务并回收本进程对象，避免结束无关进程。
-            print("[INFO] 释放WIA扫描设备以避免冲突...")
-            try:
-                force_release_wia_device()
-            except Exception as e:
-                print(f"[WARN] WIA设备释放异常（非致命）: {e}")
-        
-        # 记录日志
-        client_ip = request.remote_addr or '未知IP'
-        log_message = f"{datetime.now()} 客户端: {client_ip} 清空打印队列: {message}"
-        log_file_write(log_message + "\n")
-        
-        return jsonify({
-            'success': True,
-            'cleared_count': cleared_count,
-            'message': message
-        })
-        
-    except Exception as e:
-        return jsonify({
-            'success': False,
-            'error': str(e)
-        })
 
-# 系统修复工具API已移除，功能整合到托盘菜单中
- 
+@app.route('/api/print_tasks')
+def print_receipts():
+    return jsonify(tasks=PRINT_TASKS.get(request.args.getlist('token')[:100]))
+
+
+@app.route('/api/uploads')
+def get_uploads():
+    return jsonify(files=get_file_list())
+
+
 def get_file_list():
     """获取上传文件夹中的文件列表（包含详细信息）"""
     file_list = []
@@ -9754,7 +9261,179 @@ def get_file_list():
     
     return file_list
 
-@app.route('/', methods=['GET', 'POST'])
+@app.route('/', methods=['POST'])
+def submit_print():
+    messages, tasks = [], []
+    success_count = 0
+
+    def note(text, category):
+        messages.append((category, text.strip()))
+
+    def respond(status=200):
+        if request.accept_mimetypes.best == 'application/json':
+            return jsonify(success=success_count > 0, count=success_count,
+                           messages=messages, tasks=tasks), status
+        for category, text in messages:
+            flash(text, category)
+        return redirect(url_for('upload_file'))
+
+    printer = request.form.get('printer')
+    copies = request.form.get('copies', 1, type=int)
+    if request.form.get('copies') == 'custom':
+        copies = request.form.get('custom_copies', type=int)
+    duplex = request.form.get('duplex', 1, type=int)
+    papersize = request.form.get('papersize', '9')
+    quality = request.form.get('quality', '600x600')
+    uploaded_files = [f for f in request.files.getlist('file') if f.filename]
+    if not uploaded_files or printer not in PRINTERS:
+        note('请选择文件和当前可用的打印机', 'danger')
+        return respond(400)
+    if not copies or not 1 <= copies <= 9999 or duplex not in (1, 2, 3):
+        note('份数或单双面设置无效', 'danger')
+        return respond(400)
+    client_info = get_client_info()
+    if not claim_device('print', client_info):
+        note('设备正在处理其他打印或扫描任务，请稍后再试', 'warning')
+        return respond(409)
+    try:
+        # 处理上传的文件
+        for f in uploaded_files:
+            max_filename_length = min(
+                220, max_upload_filename_length(UPLOAD_FOLDER))
+            if max_filename_length < 1:
+                note(" 上传目录路径过长，无法安全保存文件，请调整程序位置", "danger")
+                continue
+
+            filename = safe_upload_filename(
+                f.filename, max_length=max_filename_length)
+            if filename is None:
+                note(f" 文件名无效或无法适配 Windows 路径长度，已跳过: {f.filename}", "warning")
+                continue
+            if not allowed_file(filename):
+                note(f" 文件 {f.filename} 的格式不支持，已跳过", "warning")
+                continue
+
+            # 确保文件名唯一，避免覆盖；路径始终限定在上传目录内。
+            original_filename = filename
+            counter = 0
+            max_attempts = 100
+            reserved_file = None
+            while counter <= max_attempts:
+                if counter:
+                    name, ext = os.path.splitext(original_filename)
+                    candidate_name = f"{name}_{counter}{ext}"
+                else:
+                    candidate_name = original_filename
+                filepath = safe_child_path(UPLOAD_FOLDER, candidate_name)
+                if filepath is None:
+                    break
+                try:
+                    reserved_file = open(filepath, 'xb')
+                    filename = candidate_name
+                    break
+                except FileExistsError:
+                    counter += 1
+                except OSError as e:
+                    print(f"预留上传文件失败: {e}")
+                    break
+
+            if reserved_file is None:
+                note(f" 文件 {original_filename} 名称冲突或路径无效，请重命名后再上传！", "danger")
+                continue
+
+            upload_saved = False
+            try:
+                # 独占创建文件，避免并发上传覆盖已有文件。
+                with reserved_file:
+                    f.save(reserved_file)
+
+                # 验证文件是否成功保存
+                if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
+                    try:
+                        os.remove(filepath)
+                    except OSError:
+                        pass
+                    note(f" 文件 {filename} 保存失败，请重试！", "danger")
+                    continue
+                upload_saved = True
+
+                print(f" 文件已保存: {filepath} (大小: {os.path.getsize(filepath)} 字节)")
+
+                # 根据文件类型选择最佳的静默打印方案
+                file_ext = os.path.splitext(filepath)[1].lower()
+
+                print(f" 开始打印文件: {filename} -> {printer}")
+
+                if file_ext == '.pdf':
+                    result = print_pdf_silent(filepath, printer, copies)
+                elif file_ext in ['.jpg', '.jpeg', '.png', '.bmp', '.gif']:
+                    result = print_photo(
+                        filepath, printer, copies, duplex, papersize, quality)
+                elif file_ext in ['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx']:
+                    result = print_office_silent(filepath, printer, copies)
+                elif file_ext == '.txt':
+                    result = print_text_file_simple(filepath, printer, copies)
+                else:
+                    result = print_file_with_settings(
+                        filepath, printer, copies, duplex, papersize, quality)
+
+                if isinstance(result, tuple):
+                    if len(result) >= 2:
+                        success, message = result[0], result[1]
+                    elif len(result) == 1:
+                        success, message = result[0], "打印任务已发送"
+                    else:
+                        success, message = False, "打印方法未返回结果"
+                elif result is True:
+                    success, message = True, "打印任务已发送"
+                elif result is False:
+                    success, message = False, "打印失败"
+                else:
+                    success, message = False, f"未知错误: {result}"
+
+                if success:
+                    success_count += 1
+                    if file_ext in ('.jpg', '.jpeg', '.png', '.bmp', '.gif'):
+                        # EndDoc has returned: GDI has copied the pixels, so the spooler
+                        # no longer needs the upload. Never retry deletion by filename.
+                        try:
+                            tasks.append(PRINT_TASKS.add(printer, filename, result[2]))
+                        except Exception:
+                            note('已提交，但暂时无法跟踪状态，请查看 Windows 打印队列', 'warning')
+                        try:
+                            os.remove(filepath)
+                        except OSError:
+                            note('照片已提交，暂存文件将在后台清理', 'warning')
+                    print(f" 已提交: {filename} -> {message}")
+                    note(f" {filename} {message}", "success")
+                    log_print(filename, printer, copies, duplex, papersize, quality, client_info)
+                else:
+                    print(f" 打印失败: {filename} -> {message}")
+                    note(f" {filename} 打印失败: {message}", "danger")
+                    log_print(f"{filename} 失败: {message}", printer, copies, duplex, papersize, quality, client_info)
+
+            except Exception as e:
+                if not upload_saved:
+                    try:
+                        os.remove(filepath)
+                    except OSError:
+                        pass
+                print(f"️ 打印异常: {filename} -> {str(e)}")
+                error_msg = f"打印异常: {str(e)}"
+                note(f"️ {filename} {error_msg}", "danger")
+                log_print(f"{filename} {error_msg}", printer, copies, duplex, papersize, quality, client_info)
+                import traceback
+                traceback.print_exc()
+    except Exception as exc:
+        note(f'请求处理异常：{exc}。重试前请先查看打印队列。', 'danger')
+    finally:
+        release_device('print')
+    if not messages:
+        note('请选择支持的文件格式', 'warning')
+    return respond()
+
+
+@app.route('/')
 def upload_file():
     files = get_file_list()  # 使用新的文件列表函数
     logs = get_logs()
@@ -9762,10 +9441,10 @@ def upload_file():
     # 环境状态检测已取消
     env_status = None
     
-    # 获取第一个打印机的功能信息（用于前端显示）
+    default_printer = get_default_printer()
     printer_caps = {}
     if PRINTERS:
-        printer_caps = get_printer_capabilities(PRINTERS[0])
+        printer_caps = get_printer_capabilities(default_printer if default_printer in PRINTERS else PRINTERS[0])
     else:
         # 如果没有打印机，提供默认功能信息
         printer_caps = {
@@ -9776,207 +9455,6 @@ def upload_file():
             'printer_status': '无可用打印机',
             'driver_name': '未知'
         }
-    
-    if request.method == 'POST':
-        # 处理打印请求
-        try:
-            # 检查设备状态 - 不允许打印和扫描同时进行
-            global DEVICE_STATUS
-            
-            if DEVICE_STATUS['is_scanning']:
-                scan_duration = int(time.time() - DEVICE_STATUS['scan_start_time']) if DEVICE_STATUS['scan_start_time'] else 0
-                flash(f" 设备正在扫描中，无法开始打印\n\n正在扫描: {scan_duration}秒，操作者: {DEVICE_STATUS['scan_client']}\n\n请等待扫描完成后再试", "danger")
-                return redirect(url_for('upload_file'))
-            
-            if DEVICE_STATUS['is_printing']:
-                print_duration = int(time.time() - DEVICE_STATUS['print_start_time']) if DEVICE_STATUS['print_start_time'] else 0
-                flash(f" 设备正在打印中，请等待当前任务完成\n\n正在打印: {print_duration}秒，操作者: {DEVICE_STATUS['print_client']}", "warning")
-                return redirect(url_for('upload_file'))
-            
-            # 获取客户端信息
-            client_info = get_client_info()
-            
-            # 获取表单参数
-            printer = request.form.get('printer')
-            copies = int(request.form.get('copies', 1))
-            duplex = int(request.form.get('duplex', 1))
-            papersize = request.form.get('papersize', '9')  # 默认A4 ID
-            quality = request.form.get('quality', '600x600')
-            uploaded_files = request.files.getlist('file')
-            
-            print(f" 收到打印请求: 打印机={printer}, 份数={copies}, 文件数={len(uploaded_files)}")
-            
-            # 设置打印状态
-            DEVICE_STATUS['is_printing'] = True
-            DEVICE_STATUS['print_start_time'] = time.time()
-            DEVICE_STATUS['print_client'] = client_info
-            
-            # 检查是否选择了文件
-            if not uploaded_files or all(not f.filename for f in uploaded_files):
-                flash(" 错误: 请选择要打印的文件！", "danger")
-                return redirect(url_for('upload_file'))
-            
-            # 检查是否有可用的打印机
-            if not printer or printer == "" or printer == "未检测到可用打印机":
-                flash(" 错误: 未选择有效的打印机，请检查打印机连接后重试！", "danger")
-                return redirect(url_for('upload_file'))
-            
-            # 检查是否选择了虚拟打印机
-            if not is_physical_printer(printer):
-                flash(f"️ 警告: '{printer}' 是虚拟打印机，不会进行实际打印，只会生成文件!", "warning")
-            
-            # 处理上传的文件
-            success_count = 0
-            total_files = 0
-            
-            for f in uploaded_files:
-                if not f or not f.filename:
-                    continue
-
-                max_filename_length = min(
-                    220, max_upload_filename_length(UPLOAD_FOLDER))
-                if max_filename_length < 1:
-                    flash(" 上传目录路径过长，无法安全保存文件，请调整程序位置", "danger")
-                    continue
-
-                filename = safe_upload_filename(
-                    f.filename, max_length=max_filename_length)
-                if filename is None:
-                    flash(f" 文件名无效或无法适配 Windows 路径长度，已跳过: {f.filename}", "warning")
-                    continue
-                if not allowed_file(filename):
-                    flash(f" 文件 {f.filename} 的格式不支持，已跳过", "warning")
-                    continue
-
-                total_files += 1
-
-                # 确保文件名唯一，避免覆盖；路径始终限定在上传目录内。
-                original_filename = filename
-                counter = 0
-                max_attempts = 100
-                reserved_file = None
-                while counter <= max_attempts:
-                    if counter:
-                        name, ext = os.path.splitext(original_filename)
-                        candidate_name = f"{name}_{counter}{ext}"
-                    else:
-                        candidate_name = original_filename
-                    filepath = safe_child_path(UPLOAD_FOLDER, candidate_name)
-                    if filepath is None:
-                        break
-                    try:
-                        reserved_file = open(filepath, 'xb')
-                        filename = candidate_name
-                        break
-                    except FileExistsError:
-                        counter += 1
-                    except OSError as e:
-                        print(f"预留上传文件失败: {e}")
-                        break
-
-                if reserved_file is None:
-                    flash(f" 文件 {original_filename} 名称冲突或路径无效，请重命名后再上传！", "danger")
-                    continue
-                    
-                upload_saved = False
-                try:
-                    # 独占创建文件，避免并发上传覆盖已有文件。
-                    with reserved_file:
-                        f.save(reserved_file)
-                        
-                    # 验证文件是否成功保存
-                    if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
-                        try:
-                            os.remove(filepath)
-                        except OSError:
-                            pass
-                        flash(f" 文件 {filename} 保存失败，请重试！", "danger")
-                        continue
-                    upload_saved = True
-                            
-                    print(f" 文件已保存: {filepath} (大小: {os.path.getsize(filepath)} 字节)")
-                        
-                    # 根据文件类型选择最佳的静默打印方案
-                    file_ext = os.path.splitext(filepath)[1].lower()
-
-                    print(f" 开始打印文件: {filename} -> {printer}")
-
-                    if file_ext == '.pdf':
-                        result = print_pdf_silent(filepath, printer, copies)
-                    elif file_ext in ['.jpg', '.jpeg', '.png', '.bmp', '.gif']:
-                        result = print_image_silent(filepath, printer, copies)
-                    elif file_ext in ['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx']:
-                        result = print_office_silent(filepath, printer, copies)
-                    elif file_ext == '.txt':
-                        result = print_text_file_simple(filepath, printer, copies)
-                    else:
-                        result = print_file_with_settings(
-                            filepath, printer, copies, duplex, papersize, quality)
-
-                    if isinstance(result, tuple):
-                        if len(result) >= 2:
-                            success, message = result[0], result[1]
-                        elif len(result) == 1:
-                            success, message = result[0], "打印任务已发送"
-                        else:
-                            success, message = False, "打印方法未返回结果"
-                    elif result is True:
-                        success, message = True, "打印任务已发送"
-                    elif result is False:
-                        success, message = False, "打印失败"
-                    else:
-                        success, message = False, f"未知错误: {result}"
-
-                    if success:
-                        success_count += 1
-                        print(f" 打印成功: {filename} -> {message}")
-                        flash(f" {filename} {message}", "success")
-                        log_print(filename, printer, copies, duplex, papersize, quality, client_info)
-                    else:
-                        print(f" 打印失败: {filename} -> {message}")
-                        flash(f" {filename} 打印失败: {message}", "danger")
-                        log_print(f"{filename} 失败: {message}", printer, copies, duplex, papersize, quality, client_info)
-
-                except Exception as e:
-                    if not upload_saved:
-                        try:
-                            os.remove(filepath)
-                        except OSError:
-                            pass
-                    print(f"️ 打印异常: {filename} -> {str(e)}")
-                    error_msg = f"打印异常: {str(e)}"
-                    flash(f"️ {filename} {error_msg}", "danger")
-                    log_print(f"{filename} {error_msg}", printer, copies, duplex, papersize, quality, client_info)
-                    import traceback
-                    traceback.print_exc()
-                        
-            
-            # 显示最终统计
-            if total_files > 0:
-                if success_count == total_files:
-                    flash(f" 所有文件({success_count}/{total_files})都已成功发送到打印机！", "success")
-                elif success_count > 0:
-                    flash(f"️ 部分文件打印成功({success_count}/{total_files})，请检查失败的文件", "warning")
-                else:
-                    flash(f" 所有文件打印都失败，请检查打印机状态和文件格式！", "danger")
-            else:
-                flash(" 未找到有效的文件，请检查文件格式是否支持！", "danger")
-                
-        except Exception as e:
-            print(f" POST请求处理异常: {str(e)}")
-            flash(f" 请求处理异常: {str(e)}", "danger")
-            import traceback
-            traceback.print_exc()
-        finally:
-            # 无论成功失败都要重置打印状态
-            DEVICE_STATUS['is_printing'] = False
-            DEVICE_STATUS['print_start_time'] = None
-            DEVICE_STATUS['print_client'] = ''
-        
-        return redirect(url_for('upload_file'))
-    
-    # 获取默认打印机
-    default_printer = get_default_printer()
     
     # 获取端口配置信息
     current_port = getattr(app, 'current_port', 5000)
@@ -10269,7 +9747,7 @@ def get_waitress_config_for_windows():
                 'channel_timeout': 600,          # 更长超时
                 'max_request_body_size': 209715200,  # 200MB
                 'send_bytes': 16384,             # 更大缓冲区
-                'asyncore_use_poll': True,       # 使用高效poll
+                'asyncore_use_poll': False,      # Windows 使用 select
                 'backlog': 128,
                 'recv_bytes': 16384
             }
@@ -10282,7 +9760,7 @@ def get_waitress_config_for_windows():
                 'channel_timeout': 300,
                 'max_request_body_size': 104857600,  # 100MB
                 'send_bytes': 8192,
-                'asyncore_use_poll': True,
+                'asyncore_use_poll': False,
                 'backlog': 64,
                 'recv_bytes': 8192
             }
@@ -10296,7 +9774,7 @@ def get_waitress_config_for_windows():
             'channel_timeout': 240,
             'max_request_body_size': 104857600,
             'send_bytes': 8192,
-            'asyncore_use_poll': True,
+            'asyncore_use_poll': False,
             'backlog': 64,
             'recv_bytes': 8192
         }
@@ -10591,9 +10069,9 @@ def on_enable_dhcp(icon, item):
         show_message_box("error", "无法打开网络设置", str(e))
 
 def on_open_github(icon, item):
-    """打开上游 GitHub 项目页面"""
+    """打开LanPrinting 项目主页页面"""
     import webbrowser
-    webbrowser.open("https://github.com/YXuuan/lan-printing_fork")
+    webbrowser.open("https://github.com/jiuyue52/LanPrinting")
 
 def on_view_config(icon, item):
     """查看当前配置"""
@@ -10823,7 +10301,7 @@ def build_menu(icon):
             pystray.MenuItem('保留时长', None, enabled=False),
             *[pystray.MenuItem(
                 label,
-                (lambda icon, item, d=d: on_set_scan_retention(icon, item, d)),
+                (lambda icon, item, *, d=days: on_set_scan_retention(icon, item, d)),
                 checked=is_scan_retention_checked(days))
               for label, days in SCAN_RETENTION_OPTIONS],
             pystray.Menu.SEPARATOR,
@@ -10838,7 +10316,7 @@ def build_menu(icon):
             pystray.MenuItem('状态：' + ('可见' if CONSOLE_VISIBLE else '隐藏'), None, enabled=False),
         )),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem('上游 GitHub 项目', on_open_github),
+        pystray.MenuItem('LanPrinting 项目主页', on_open_github),
         pystray.MenuItem('二维码生成插件', on_open_qr_plugin),
         pystray.MenuItem('退出', on_quit)
     )
@@ -11012,6 +10490,21 @@ def check_windows_features():
     
     return issues, suggestions
 
+if __name__ == '__main__' and '--self-test' in sys.argv:
+    # Exercise the frozen application without binding a port or starting a print job.
+    for asset in ('logo.ico', 'bootstrap.min.css', 'bootstrap.bundle.min.js'):
+        if not os.path.isfile(path_manager.get_resource_path(asset)):
+            raise SystemExit('Missing asset: ' + asset)
+    if not scan_image_utils or not build_menu(None):
+        raise SystemExit('Module or tray menu unavailable')
+    PRINTERS = []
+    with app.test_client() as client:
+        if client.get('/').status_code != 200 or client.get('/api/print_tasks').json != {'tasks': []}:
+            raise SystemExit('Web UI self-test failed')
+    print('LANPRINT_SELF_TEST_OK')
+    sys.exit(0)
+
+
 if __name__ == '__main__':
     try:
         debug_log('=' * 50)
@@ -11087,7 +10580,7 @@ if __name__ == '__main__':
         
         print("=" * 60)
         print("              内网打印及扫描服务")
-        print("    GitHub: https://github.com/YXuuan/lan-printing_fork")
+        print("    GitHub: https://github.com/jiuyue52/LanPrinting")
         print("=" * 60)
         
         # 检测中文计算机名
@@ -11283,10 +10776,6 @@ if __name__ == '__main__':
             # 在线模式启动成功
             print(" 在线模式已就绪")
             
-            # 检测网络模式并显示相应提示
-            network_mode = detect_network_mode()
-            external_ip = get_external_ip()
-            
             print(f"   访问地址: http://{local_ip}:{port}")
             
             if len(PRINTERS) > 0:
@@ -11294,17 +10783,6 @@ if __name__ == '__main__':
             else:
                 print("   未检测到打印机，请检查打印机连接")
             
-            # 根据网络模式给出不同提示
-            if network_mode == "internal_tunnel" and external_ip:
-                print("    局域网环境")
-                print(f"      • 内网IP: {local_ip}")
-                if external_ip:
-                    print(f"      • 路由器公网IP: {external_ip}")
-            elif network_mode == "public":
-                print("    公网环境 - 外部可直接访问")
-            else:
-                print("    局域网环境")
-        
         print("右键托盘图标查看更多功能")
             
             # 启动成功提示已移除，程序静默启动
@@ -11394,7 +10872,7 @@ if __name__ == '__main__':
 5. 【依赖问题】重新下载完整版程序
 
  获取帮助：
-• GitHub Issues: https://github.com/YXuuan/lan-printing_fork/issues
+• GitHub Issues: https://github.com/jiuyue52/LanPrinting/issues
 • 提交时请包含上述系统信息和错误详情
 
 --- 技术详情 (请复制给开发者) ---

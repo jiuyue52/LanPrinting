@@ -1,125 +1,40 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""
-PyInstaller .spec for print_server2.6.
+"""Directory bundle. Never collect uploads, scans, configuration or local tools."""
 
-This EXE + COLLECT configuration creates a directory bundle (onedir), not a
-single-file executable. Poppler binaries are included only when the archive
-has already been extracted to ./poppler/Library/bin.
-"""
+import sys
+from importlib.metadata import distribution
+from pathlib import Path
 
-import os
-from PyInstaller.utils.hooks import collect_submodules
-from PyInstaller.utils.hooks import collect_dynamic_libs
-from PyInstaller.utils.hooks import collect_data_files
-from PyInstaller.utils.hooks import copy_metadata
-# Tree helper removed for compatibility; binaries collected manually below
+name = 'print_server2.6'
+assets = ['logo.ico', 'bootstrap.min.css', 'bootstrap.bundle.min.js', 'LICENSE']
+datas = [(file, '.') for file in assets]
 
-block_cipher = None
+# Include the Python license and each installed dependency's license notices.
+datas.append((str(Path(sys.base_prefix) / 'LICENSE.txt'), 'licenses/Python'))
+for line in (Path(SPECPATH) / 'requirements-win7.txt').read_text().splitlines():
+    if '==' not in line:
+        continue
+    package = line.split('==')[0]
+    for file in distribution(package).files:
+        if file.name.lower().startswith(('copying', 'license', 'notice')):
+            datas.append((str(file.locate()), str(Path('licenses') / package / file.parent)))
 
-script = 'print_server2.6.py'
-pathex = [os.path.abspath('.')]
+# These backends are imported dynamically or used only in a device-specific path.
+hiddenimports = ['pystray._win32', 'comtypes.persist', 'comtypes.stream',
+                 'win32gui', 'PIL.ImageWin']
 
-hiddenimports = [
-    'comtypes',
-    'comtypes.client',
-    'comtypes.stream',
-    'win32com',
-    'win32com.client',
-    'win32api',
-    'win32print',
-    'win32con',
-    'winreg',
-    'wmi',
-    'ctypes',
-    'ctypes.wintypes',
-    'pysnmp',
-    'pysnmp.hlapi',
-    'requests',
-    'requests_toolbelt',
-    'urllib3',
-    'certifi',
-    'chardet',
-    'flask',
-    'flask_cors',
-    'flask.json',
-    'flask.helpers',
-    'requests',
-    'werkzeug',
-    'waitress',
-    'pdf2image',
-    'pystray',
-    'pystray._base',
-    'pystray._win32',
-    'PIL',
-    'PIL.Image',
-    'PIL.ImageDraw',
-    'PIL.ImageFont',
-    'PIL.ImageOps',
-]
-hiddenimports += collect_submodules('pystray') if os.path.isdir(os.path.join(pathex[0], 'pystray')) else []
-
-datas = []
-def add_if_exists(src, dest=None):
-    if not dest:
-        dest = os.path.basename(src)
-    if os.path.exists(src):
-        if os.path.isdir(src):
-            for root, _, files in os.walk(src):
-                for f in files:
-                    full = os.path.join(root, f)
-                    rel = os.path.relpath(full, src)
-                    datas.append((full, os.path.join(dest, rel)))
-        else:
-            datas.append((src, dest))
-
-add_if_exists(os.path.join('.', 'uploads'), 'uploads')
-add_if_exists(os.path.join('.', 'scanned_files'), 'scanned_files')
-add_if_exists(os.path.join('.', 'logo.ico'), '.')
-add_if_exists(os.path.join('.', 'bootstrap.min.css'), '.')
-add_if_exists(os.path.join('.', 'bootstrap.bundle.min.js'), '.')
-
-poppler_dir = os.path.join('.', 'poppler', 'Library', 'bin')
-
-# 收集 poppler bin 下所有文件作为 binaries（放到运行时的 poppler_bin 目录）
-poppler_binaries = []
-if os.path.isdir(poppler_dir):
-    for root, _, files in os.walk(poppler_dir):
-        for f in files:
-            full = os.path.join(root, f)
-            rel = os.path.relpath(full, poppler_dir)
-            dest = os.path.join('poppler_bin', rel)
-            poppler_binaries.append((full, dest))
-
-a = Analysis([script],
-             pathex=pathex,
-             binaries=poppler_binaries,
-             datas=datas,
-             hiddenimports=hiddenimports,
-             hookspath=[],
-             runtime_hooks=[],
-             excludes=[],
-             win_no_prefer_redirects=False,
-             win_private_assemblies=False,
-             cipher=block_cipher)
-
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
-
-exe = EXE(pyz,
-          a.scripts,
-          a.binaries,
-          a.zipfiles,
-          a.datas,
-          name='print_server2.6',
-          debug=False,
-          strip=False,
-          upx=True,
-          console=True,
-          icon='logo.ico' if os.path.exists('logo.ico') else None)
-
-coll = COLLECT(exe,
-               a.binaries,
-               a.zipfiles,
-               a.datas,
-               strip=False,
-               upx=True,
-               name='print_server2.6')
+# Pythonwin's interactive COM browser and setuptools' package browser are not
+# used by the server. Avoid their optional GUI DLLs and development hooks.
+a = Analysis([name + '.py'], pathex=[SPECPATH], datas=datas, hiddenimports=hiddenimports,
+             excludes=['win32ui', 'pywin', 'pkg_resources'])
+# Only CPython and its locked wheels may provide native code. Win7 itself must
+# have the Universal C Runtime update; do not copy the build PC's system DLLs.
+for dest, source, _ in list(a.binaries):
+    if dest.lower().startswith(('api-ms-win-', 'ucrtbase.')):
+        a.binaries.remove((dest, source, _))
+    elif Path(sys.base_prefix).resolve() not in Path(source).resolve().parents:
+        raise ValueError('Unexpected binary outside the build environment: ' + source)
+pyz = PYZ(a.pure, a.zipped_data)
+exe = EXE(pyz, a.scripts, exclude_binaries=True, name=name, icon='logo.ico',
+          upx=False, console=True)
+coll = COLLECT(exe, a.binaries, a.zipfiles, a.datas, upx=False, name=name)

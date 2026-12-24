@@ -36,22 +36,29 @@
 
 9. **默认 JPEG 压缩至约 1~2MB**；默认进入「扫描」页。
 
+10. **手机打印状态可见**
+    - 上传时显示传输进度，并持续查看 Windows 打印机队列。
+    - 上传文件列表与打印机实际队列分开展示；任务离开 Windows 队列时网页会提示。
+    - 队列状态由打印驱动提供，不能保证纸张已经实际输出；成功提交的照片暂存副本会立即删除，其他上传文件通常在超过10分钟后由后台清理。
+
+11. **图片打印路径优化**
+    - JPG/PNG 等图片直接交给 GDI 和所选打印机处理，按可打印区域等比例排版，不经服务端有损压缩。
+    - 会请求应用所选纸张、分辨率和单双面设置；驱动不支持的设置可能被忽略或调整。
+    - 原图像素不足或已经模糊时，单纯提高打印机分辨率不能恢复细节。PDF、Office 文档仍由各自打印程序处理。
+
 ## 构建与发布
 
-上游 README 曾列出 `lan-printing_32bit.exe`、`lan-printing_64bit.exe` 和离线包，但当前源码没有可见的 GitHub Actions 构建流程，也没有锁定打包依赖的 requirements 文件。因此，无法从仓库确认这些二进制是怎样构建的，也不能据此复现同一产物。
+可在 64 位 Windows 构建机上运行 `.\build-win7.ps1`。脚本使用锁定的 Python 3.8.10 和依赖版本，先运行测试，再由 PyInstaller 生成目录式程序并打包为 `dist\lan-printing-win7-x64.zip`；解压后运行 `print_server2.6\print_server2.6.exe`。上传到 `main` 后，GitHub Actions 也会自动构建同名 ZIP，可从该次工作流的 Artifacts 下载。它不是上游 README 所列的单文件 exe。
 
-仓库中的 `print_server2.6.spec` 使用 PyInstaller 的 `EXE` 与 `COLLECT`，生成的是目录式程序包，程序名为 `print_server2.6`；它与上游 README 所称的单文件 `lan-printing_64bit.exe` 不一致。配置还只会在 Poppler 已解压到 `poppler/Library/bin` 时打包其文件，而仓库当前保存的是 `poppler.rar`。构建前必须先解决这些差异并验证产物。
-
-构建 64 位程序需要在 64 位 Python 环境中安装与目标 Python 版本兼容的依赖，再用 PyInstaller 打包。若要支持 Windows 7，必须在 Windows 7 64 位设备上实际启动并验证打印、扫描和 PDF 转换；只在较新的 Windows 构建或测试并不能证明 Win7 可用。本分支目前没有生成或验证新的 exe。
+目标系统是 Windows 7 SP1 x64；需安装 [Universal C Runtime 更新 KB2999226](https://support.microsoft.com/en-us/servicing/os/windows/2020/04/update-for-universal-c-runtime-in-windows) 并重启。PyInstaller 4.10 文档说明 Windows 7 可能可运行，但不属于其支持范围，因此本包不宣称获得 PyInstaller 官方 Win7 支持。此构建不内置 Poppler，PDF 打印仍需目标机能从系统 PATH 或 `POPPLER_PATH` 找到 Poppler。构建机上的测试和自检只能验证程序包本身，不能证明目标 Win7 的打印机、扫描仪和 PDF 环境可用，仍须在实际设备上确认。
 
 ## 源码运行
 
-需要 Python 3.7 环境及依赖（Flask、Pillow、pywin32、comtypes、WMI、pystray、pdf2image、requests、pysnmp 等）：
+源码运行使用 64 位 Python 3.8.10 和锁定依赖：
 
 ```bash
+python -m pip install --require-hashes -r requirements-win7.txt
 python print_server2.6.py --port=5000
-# 详细日志
-set LAN_PRINT_DEBUG=1 && python print_server2.6.py --port=5000
 ```
 
 源码说明：
@@ -69,10 +76,13 @@ Web 页面需要支持 Fetch API 的现代浏览器；IE 11 不支持页面所�
 
 ## 本分支验证范围
 
-- `tests/test_file_paths.py` 覆盖上传文件名清理、路径穿越、Windows 路径长度预算和目录链接预算；当前修订尚未在可用的 Python 环境中复跑。
+- Windows x64 Python 3.8.10 环境中，23 项自动化测试通过，2 项符号链接测试因当前权限跳过；主程序自检通过。
+- 图片打印逻辑还在 Microsoft Print to PDF 上做过 GDI 检查；这不等同于公司 Win7 实机或实体打印机验证。
 - 当前没有在 Windows 7 实机或连接打印机、扫描仪的环境中验证本分支；Win7 运行结果仍需在目标电脑上确认。
 - 托盘的静态 IP / DHCP 项目会打开 Windows 网卡设置页，由用户按公司网络参数手动设置。程序不会再猜网关或子网掩码，也不会自动修改网卡。
 
-## 致谢
+## 代码来源与致谢
 
-功能增强基于原项目 `a937750307/lan-printing` 的 2.6 分支。
+本项目基于 [YXuuan/lan-printing_fork](https://github.com/YXuuan/lan-printing_fork)，感谢 YXuuan 对原项目的维护与增强。本地分支在此基础上继续修复 Windows 7 托盘交互、手机端界面，并改进打印队列反馈和图片打印路径。
+
+该上游项目源自 [a937750307/lan-printing](https://github.com/a937750307/lan-printing) 的 2.6 分支。仓库保留上游 BSD 2-Clause 许可证和原版权声明；分发源码或二进制时请一并保留许可文本。
