@@ -3672,22 +3672,22 @@ HTML = '''
             <button type="button" class="btn btn-primary" id="scanTabBtn" onclick="switchTab('scan')">扫描</button>
         </nav>
         <nav class="utility-links" aria-label="实用功能">
-        {% if show_log_settings %}
-        <a class="log-link" href="/settings/logs">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 12h7m-7 4h7"/></svg>
-            <span>日志管理</span>
-        </a>
-        {% endif %}
         {% if file_transfer_enabled %}
         <a class="log-link" href="/shared">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 16V4m0 0L8 8m4-4 4 4"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg>
-            <span>文件传输</span>
+            <span>文件中转</span>
         </a>
         {% endif %}
         {% if templates_enabled %}
         <a class="log-link" href="/templates">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 5h6l2 2h8v12H4z"/><path d="M4 9h16"/></svg>
-            <span>常用模板</span>
+            <span>模板库</span>
+        </a>
+        {% endif %}
+        {% if show_log_settings %}
+        <a class="log-link" href="/settings/logs">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 12h7m-7 4h7"/></svg>
+            <span>日志管理</span>
         </a>
         {% endif %}
         </nav>
@@ -9376,6 +9376,34 @@ def get_file_list():
     
     return file_list
 
+def _dispatch_file_print(filepath, printer, copies, duplex, papersize, quality):
+    """Send an existing local file to its format-specific print backend."""
+    file_ext = os.path.splitext(filepath)[1].lower()
+    if file_ext == '.pdf':
+        result = print_pdf_silent(filepath, printer, copies)
+    elif file_ext in ('.jpg', '.jpeg', '.png', '.bmp', '.gif'):
+        result = print_photo(filepath, printer, copies, duplex, papersize, quality)
+    elif file_ext in ('.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx'):
+        result = print_office_silent(filepath, printer, copies)
+    elif file_ext == '.txt':
+        result = print_text_file_simple(filepath, printer, copies)
+    else:
+        result = print_file_with_settings(
+            filepath, printer, copies, duplex, papersize, quality)
+
+    if isinstance(result, tuple):
+        if len(result) >= 2:
+            return bool(result[0]), result[1], result
+        if len(result) == 1:
+            return bool(result[0]), '打印任务已发送', result
+        return False, '打印方法未返回结果', result
+    if result is True:
+        return True, '打印任务已发送', result
+    if result is False:
+        return False, '打印失败', result
+    return False, '未知错误: {}'.format(result), result
+
+
 @app.route('/', methods=['POST'])
 def submit_print():
     messages, tasks = [], []
@@ -9474,37 +9502,10 @@ def submit_print():
 
                 print(f" 文件已保存: {filepath} (大小: {os.path.getsize(filepath)} 字节)")
 
-                # 根据文件类型选择最佳的静默打印方案
-                file_ext = os.path.splitext(filepath)[1].lower()
-
                 print(f" 开始打印文件: {filename} -> {printer}")
-
-                if file_ext == '.pdf':
-                    result = print_pdf_silent(filepath, printer, copies)
-                elif file_ext in ['.jpg', '.jpeg', '.png', '.bmp', '.gif']:
-                    result = print_photo(
-                        filepath, printer, copies, duplex, papersize, quality)
-                elif file_ext in ['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx']:
-                    result = print_office_silent(filepath, printer, copies)
-                elif file_ext == '.txt':
-                    result = print_text_file_simple(filepath, printer, copies)
-                else:
-                    result = print_file_with_settings(
-                        filepath, printer, copies, duplex, papersize, quality)
-
-                if isinstance(result, tuple):
-                    if len(result) >= 2:
-                        success, message = result[0], result[1]
-                    elif len(result) == 1:
-                        success, message = result[0], "打印任务已发送"
-                    else:
-                        success, message = False, "打印方法未返回结果"
-                elif result is True:
-                    success, message = True, "打印任务已发送"
-                elif result is False:
-                    success, message = False, "打印失败"
-                else:
-                    success, message = False, f"未知错误: {result}"
+                success, message, result = _dispatch_file_print(
+                    filepath, printer, copies, duplex, papersize, quality)
+                file_ext = os.path.splitext(filepath)[1].lower()
 
                 if success:
                     success_count += 1
@@ -9784,11 +9785,21 @@ def _optional_storage_config():
     return load_config()
 
 
+def _managed_retention_summary(value, default_days):
+    try:
+        days = int(value)
+    except (TypeError, ValueError):
+        days = default_days
+    if days <= 0:
+        return '当前不会自动清理，需手动删除。'
+    return '保留 {} 天，后台每 30 分钟检查并清理超期文件。'.format(days)
+
+
 def _managed_file_rows(folder):
     rows = []
     try:
         for name in os.listdir(folder):
-            path = safe_child_path(folder, name)
+            path = _managed_file_path(folder, name)
             if not path or not os.path.isfile(path):
                 continue
             stat = os.stat(path)
@@ -9796,10 +9807,22 @@ def _managed_file_rows(folder):
                 'name': name,
                 'size': stat.st_size,
                 'modified': datetime.fromtimestamp(stat.st_mtime).strftime('%Y-%m-%d %H:%M'),
+                'printable': allowed_file(name),
             })
     except OSError:
         pass
     return sorted(rows, key=lambda row: row['modified'], reverse=True)
+
+
+def _managed_file_path(folder, filename):
+    """Resolve a managed file without following a user-created symbolic link."""
+    path = safe_child_path(folder, filename)
+    if not path:
+        return None
+    lexical_path = os.path.abspath(os.path.join(os.path.abspath(folder), filename))
+    if os.path.islink(lexical_path):
+        return None
+    return path
 
 
 def _cleanup_managed_folder(folder, retention_days):
@@ -9813,7 +9836,7 @@ def _cleanup_managed_folder(folder, retention_days):
     removed = 0
     try:
         for name in os.listdir(folder):
-            path = safe_child_path(folder, name)
+            path = _managed_file_path(folder, name)
             if path and os.path.isfile(path):
                 try:
                     if os.path.getmtime(path) < cutoff:
@@ -9826,38 +9849,122 @@ def _cleanup_managed_folder(folder, retention_days):
     return removed
 
 
-def _optional_storage_page(title, description, rows, download_prefix,
-                           upload=False, message=''):
+def _optional_storage_page(title, description, rows, storage, upload=False,
+                           message='', templates_enabled=False, printers=None,
+                           default_printer='', retention_hint=''):
     notice = '<p class="notice">{}</p>'.format(html.escape(message)) if message else ''
+    printers = printers or []
+    default_printer = default_printer if default_printer in printers else (
+        printers[0] if printers else '')
     items = []
     for row in rows:
         name = row['name']
         encoded = urllib.parse.quote(name, safe='')
+        escaped_name = html.escape(name)
+        action_forms = [
+            '<a class="action-button download" href="/{}/download/{}" download>下载</a>'
+            .format(storage, encoded)
+        ]
+        if row.get('printable'):
+            action_forms.append(
+                '''<form class="inline-action print-form" method="post"
+action="/api/managed-files/{}/{}/print" data-file="{}">
+<input type="hidden" name="token" value="{}">
+<input type="hidden" name="printer" value="{}">
+<input type="hidden" name="copies" value="1">
+<input type="hidden" name="duplex" value="1">
+<input type="hidden" name="papersize" value="9">
+<input type="hidden" name="quality" value="600x600">
+<button class="action-button print" type="submit"{}>打印</button></form>'''
+                .format(storage, encoded, html.escape(name, quote=True),
+                        SHARED_FILES_TOKEN, html.escape(default_printer, quote=True),
+                        '' if printers else ' disabled'))
+        if storage == 'shared' and templates_enabled:
+            action_forms.append(
+                '''<form class="inline-action move-form" method="post"
+action="/api/managed-files/shared/{}/move" data-file="{}">
+<input type="hidden" name="token" value="{}">
+<button class="action-button move" type="submit">转存到模板库</button></form>'''
+                .format(encoded, html.escape(name, quote=True), SHARED_FILES_TOKEN))
+        action_forms.append(
+            '''<form class="inline-action delete-form" method="post"
+action="/api/managed-files/{}/{}/delete" data-file="{}">
+<input type="hidden" name="token" value="{}">
+<button class="action-button delete" type="submit">删除</button></form>'''
+            .format(storage, encoded, html.escape(name, quote=True), SHARED_FILES_TOKEN))
         items.append(
-            '<li><div><a class="filename" href="{}/{}">{}</a>'
-            '<small>{} · {}</small></div><a class="download" href="{}/{}" download>下载</a></li>'
-            .format(download_prefix, encoded, html.escape(name),
-                    _format_file_size(row['size']), html.escape(row['modified']),
-                    download_prefix, encoded))
+            '<li><div class="file-info"><span class="filename">{}</span>'
+            '<small>{} · {}</small></div><div class="file-actions">{}</div></li>'
+            .format(escaped_name, _format_file_size(row['size']),
+                    html.escape(row['modified']), ''.join(action_forms)))
     if not items:
-        items.append('<li class="empty">这里还没有文件。</li>')
+        empty_message = ('这里还没有文件。上传后可以下载、打印，或转存到模板库。'
+                         if storage == 'shared' else
+                         '模板库还是空的。可从文件中转页转存，或在服务电脑的 templates 文件夹中添加。')
+        items.append('<li class="empty">{}</li>'.format(empty_message))
     upload_form = ''
     if upload:
         upload_form = '''<form class="upload" method="post" enctype="multipart/form-data">
 <input type="hidden" name="token" value="__TOKEN__">
-<label for="files">选择要共享的文件</label>
-<input id="files" name="files" type="file" multiple required>
-<button type="submit">上传文件</button>
-<p id="uploadStatus" role="status" aria-live="polite"></p>
-<small>单次请求总大小上限 100 MB。上传完成后，服务电脑根目录的 shared_files 文件夹会出现文件。</small>
+<label class="drop-zone" for="files" id="dropZone">
+<input id="files" class="file-picker" name="files" type="file" multiple required>
+<svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></svg>
+<strong>点击选择文件，或拖到这里</strong>
+<span>可多选，文件会暂存在服务电脑的 shared_files 文件夹</span>
+</label>
+<div class="upload-summary" id="selectedSummary" hidden></div>
+<div class="upload-footer"><small>单次请求总大小上限 100 MB。__RETENTION_HINT__</small>
+<button type="submit" class="upload-button">上传文件</button></div>
+<p id="uploadStatus" class="upload-status" role="status" aria-live="polite"></p>
 </form>
 <script>
-document.querySelector('.upload').addEventListener('submit', function(event) {
+var uploadForm = document.querySelector('.upload');
+var fileInput = document.getElementById('files');
+var dropZone = document.getElementById('dropZone');
+var selectedSummary = document.getElementById('selectedSummary');
+var uploadStatus = document.getElementById('uploadStatus');
+function formatUploadSize(bytes) {
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB';
+    return (bytes / 1048576).toFixed(1) + ' MB';
+}
+function updateSelectedFiles() {
+    var total = 0, names = [], index;
+    for (index = 0; index < fileInput.files.length; index++) {
+        total += fileInput.files[index].size;
+        names.push(fileInput.files[index].name);
+    }
+    selectedSummary.style.display = names.length ? 'block' : 'none';
+    selectedSummary.textContent = names.length
+        ? names.length + ' 个文件 · ' + formatUploadSize(total) + ' · ' + names.join('、')
+        : '';
+}
+fileInput.addEventListener('change', updateSelectedFiles);
+dropZone.addEventListener('dragover', function(event) {
     event.preventDefault();
-    var form = event.currentTarget, button = form.querySelector('button');
-    var status = document.getElementById('uploadStatus');
-    var files = form.querySelector('input[type="file"]').files;
-    var total = Array.from(files).reduce(function(sum, file) { return sum + file.size; }, 0);
+    dropZone.classList.add('dragging');
+});
+dropZone.addEventListener('dragleave', function() {
+    dropZone.classList.remove('dragging');
+});
+dropZone.addEventListener('drop', function(event) {
+    event.preventDefault();
+    dropZone.classList.remove('dragging');
+    if (event.dataTransfer && event.dataTransfer.files) {
+        try {
+            fileInput.files = event.dataTransfer.files;
+            updateSelectedFiles();
+        } catch (ignore) {
+            uploadStatus.textContent = '此浏览器不支持拖放上传，请点击区域选择文件。';
+        }
+    }
+});
+uploadForm.addEventListener('submit', function(event) {
+    event.preventDefault();
+    var form = event.currentTarget, button = form.querySelector('.upload-button');
+    var status = uploadStatus;
+    var files = fileInput.files, total = 0, index;
+    for (index = 0; index < files.length; index++) total += files[index].size;
     if (total >= 100 * 1024 * 1024) {
         status.textContent = '文件总大小超过单次上传限制，请分批上传。';
         return;
@@ -9889,7 +9996,27 @@ document.querySelector('.upload').addEventListener('submit', function(event) {
     };
     xhr.send(new FormData(form));
 });
-</script>'''.replace('__TOKEN__', SHARED_FILES_TOKEN)
+</script>'''.replace('__TOKEN__', SHARED_FILES_TOKEN).replace(
+            '__RETENTION_HINT__', html.escape(retention_hint))
+    print_settings = ''
+    if printers and any(row.get('printable') for row in rows):
+        options = ''.join(
+            '<option value="{}"{}>{}</option>'.format(
+                html.escape(printer, quote=True),
+                ' selected' if printer == default_printer else '',
+                html.escape(printer))
+            for printer in printers)
+        print_settings = '''<section class="print-settings" aria-label="打印设置">
+<div><label for="storagePrinter">打印机</label><select id="storagePrinter">__PRINTER_OPTIONS__</select></div>
+<div><label for="storageCopies">份数</label><input id="storageCopies" type="number" min="1" max="9999" value="1"></div>
+<small>照片使用默认的 A4、600×600 和单面设置；其他格式按对应程序的默认设置打印。</small>
+</section>'''.replace('__PRINTER_OPTIONS__', options)
+    print_notice = ''
+    if not printers and any(row.get('printable') for row in rows):
+        print_notice = (
+            '<p class="print-unavailable" role="status">'
+            '未检测到可用打印机。请在服务电脑检查打印机连接和驱动，'
+            '然后重启服务或刷新打印机列表。</p>')
     page = '''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -9902,21 +10029,93 @@ header{display:flex;justify-content:space-between;align-items:center;gap:12px;fl
 h1{font-size:1.35rem;margin:0}p{color:#526078}a{color:#205cce;text-decoration:none}
 a,button{min-height:42px;display:inline-flex;align-items:center}
 ul{list-style:none;padding:0;margin:16px 0}li{display:flex;align-items:center;justify-content:space-between;
-gap:12px;padding:12px 0;border-bottom:1px solid #e5eaf2;min-width:0}
-li>div{min-width:0}.filename{display:block;overflow-wrap:anywhere;word-break:break-word}
-small{display:block;color:#64748b;margin-top:3px}.download,button{border-radius:9px;padding:8px 13px;
-border:1px solid #cbd5e1;background:#f8fafc;color:#244b83;font:inherit}
-.download{flex-shrink:0;white-space:nowrap;justify-content:center}
-.upload{margin:18px 0;padding:16px;background:#f8faff;border:1px solid #e1e7f1;border-radius:12px}
-.upload label{display:block;font-weight:600;margin-bottom:8px}.upload input{display:block;max-width:100%;margin:8px 0 12px}
-.upload button{background:#205cce;color:white;border:0;cursor:pointer}.upload small{margin-top:10px}
+gap:14px;padding:14px 0;border-bottom:1px solid #e5eaf2;min-width:0}
+.file-info{min-width:0;flex:1}.filename{display:block;overflow-wrap:anywhere;word-break:break-word;font-weight:600}
+small{display:block;color:#64748b;margin-top:3px}.file-actions{display:flex;align-items:center;justify-content:flex-end;
+flex-wrap:wrap;gap:7px}.inline-action{display:inline-flex;margin:0}
+.action-button,button{border-radius:9px;padding:8px 12px;border:1px solid #cbd5e1;background:#f8fafc;
+color:#244b83;font:inherit;cursor:pointer;text-decoration:none;justify-content:center;white-space:nowrap}
+.action-button.print,.upload-button{background:#205cce;color:white;border-color:#205cce}
+.action-button.delete{color:#a6333a;border-color:#e8c4c7;background:#fffafa}
+.action-button:disabled{opacity:.48;cursor:not-allowed}
+.upload{margin:20px 0;padding:16px;background:#fff;border:1px solid #e1e7f1;border-radius:14px}
+.drop-zone{position:relative;display:flex;min-height:170px;flex-direction:column;align-items:center;justify-content:center;
+gap:7px;padding:20px;border:2px dashed #c7d5e8;border-radius:14px;background:#f7faff;color:#24558e;
+text-align:center;cursor:pointer;transition:border-color .16s ease,background-color .16s ease}
+.drop-zone:hover,.drop-zone.dragging{border-color:#3975d8;background:#edf4ff}
+.drop-zone:focus-within{outline:3px solid #9bbcf1;outline-offset:2px}
+.drop-zone svg{color:#647b9b}.drop-zone strong{font-size:1.02rem}.drop-zone span{color:#64748b;font-size:.9rem}
+.file-picker{position:absolute;width:1px;height:1px;overflow:hidden;opacity:0;clip:rect(0,0,0,0)}
+.upload-summary{margin-top:10px;padding:10px 12px;border-radius:9px;background:#f1f5fb;color:#3f526c;
+overflow-wrap:anywhere;font-size:.9rem}
+.upload-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:12px}
+.upload-footer small{margin:0}.upload-button{min-width:120px}
+.upload-status{min-height:1.4em;margin:8px 0 0;font-size:.9rem}
+.notice{padding:11px 13px;border:1px solid #cbdcf3;border-radius:10px;background:#f2f7ff;color:#31547f}
+.print-settings{display:flex;align-items:end;flex-wrap:wrap;gap:12px;margin:18px 0 8px;padding:14px;
+border:1px solid #e1e7f1;border-radius:12px;background:#f8faff}
+.print-settings>div{display:flex;align-items:center;gap:8px}.print-settings label{font-weight:600}
+.print-settings select,.print-settings input{min-height:40px;max-width:100%;padding:7px 10px;border:1px solid #cbd5e1;
+border-radius:8px;background:white;color:#172033;font:inherit}.print-settings small{flex-basis:100%;margin:0}
+.print-unavailable{margin:18px 0 8px;padding:11px 13px;border:1px solid #f0d5a5;border-radius:10px;
+background:#fff9ec;color:#79520d}
 .empty{color:#64748b}@media(max-width:600px){body{padding:10px}main{margin:2vh auto;padding:17px}
-li{align-items:flex-start}button{width:100%;justify-content:center}}
+li{align-items:flex-start;flex-direction:column}.file-actions{width:100%;justify-content:flex-start}
+.action-button{min-height:44px}.upload-footer{align-items:stretch;flex-direction:column}
+.upload-button{width:100%;min-height:46px}.print-settings>div{flex:1;flex-direction:column;align-items:stretch}
+.print-settings select,.print-settings input{width:100%}}
 </style></head><body><main><header><h1>__TITLE__</h1><a href="/">返回首页</a></header>
-<p>__DESCRIPTION__</p>__NOTICE____UPLOAD__<ul>__ROWS__</ul></main></body></html>'''
+<p>__DESCRIPTION__</p>__NOTICE____PRINT_SETTINGS____PRINT_NOTICE____UPLOAD__<ul>__ROWS__</ul>
+<script>
+var storagePrinter = document.getElementById('storagePrinter');
+var storageCopies = document.getElementById('storageCopies');
+var printForms = document.querySelectorAll('.print-form');
+for (var i = 0; i < printForms.length; i++) {
+    (function(form) {
+    form.addEventListener('submit', function(event) {
+        var printer = storagePrinter ? storagePrinter.value : '';
+        var copies = storageCopies ? parseInt(storageCopies.value, 10) : 1;
+        if (!printer || !copies || copies < 1 || copies > 9999) {
+            event.preventDefault();
+            alert('请选择打印机并填写 1 到 9999 之间的份数。');
+            return;
+        }
+        if (!confirm('将“' + form.getAttribute('data-file') + '”以 ' + copies +
+                ' 份发送到“' + printer + '”？')) {
+            event.preventDefault();
+            return;
+        }
+        form.elements.printer.value = printer;
+        form.elements.copies.value = copies;
+    });
+    })(printForms[i]);
+}
+var moveForms = document.querySelectorAll('.move-form');
+for (var j = 0; j < moveForms.length; j++) {
+    (function(form) {
+    form.addEventListener('submit', function(event) {
+        if (!confirm('将“' + form.getAttribute('data-file') +
+                '”移出文件中转区并保存到模板库？')) event.preventDefault();
+    });
+    })(moveForms[j]);
+}
+var deleteForms = document.querySelectorAll('.delete-form');
+for (var k = 0; k < deleteForms.length; k++) {
+    (function(form) {
+    form.addEventListener('submit', function(event) {
+        if (!confirm('确定删除“' + form.getAttribute('data-file') + '”？此操作无法撤销。')) {
+            event.preventDefault();
+        }
+    });
+    })(deleteForms[k]);
+}
+</script></main></body></html>'''
     return (page.replace('__TITLE__', html.escape(title))
             .replace('__DESCRIPTION__', html.escape(description))
             .replace('__NOTICE__', notice)
+            .replace('__PRINT_SETTINGS__', print_settings)
+            .replace('__PRINT_NOTICE__', print_notice)
+            .replace('__RETENTION_HINT__', html.escape(retention_hint))
             .replace('__UPLOAD__', upload_form)
             .replace('__ROWS__', ''.join(items)))
 
@@ -9930,7 +10129,8 @@ def shared_files_page():
         return '文件传输仅允许本机和局域网访问。', 403
     folder = path_manager.get_shared_files_dir()
     os.makedirs(folder, exist_ok=True)
-    _cleanup_managed_folder(folder, config.get('file_transfer_retention_days', 7))
+    retention_hint = _managed_retention_summary(
+        config.get('file_transfer_retention_days', 7), 7)
     message = ''
     if request.method == 'POST':
         if not hmac.compare_digest(request.form.get('token', '').encode('utf-8'),
@@ -9978,11 +10178,18 @@ def shared_files_page():
                 message += '另有 {} 个文件因名称冲突或保存失败未能上传。'.format(failed)
         rows = _managed_file_rows(folder)
         return _optional_storage_page(
-            '文件传输', '在可信任的局域网内把文件暂存到服务电脑，随后可从这里下载。',
-            rows, '/shared/download', upload=True, message=message)
+        '文件中转', '在可信任的局域网内暂存文件；需要长期保留时，可转存到模板库。',
+        rows, 'shared', upload=True, message=message,
+        templates_enabled=config.get('templates_enabled') is True,
+        printers=PRINTERS, default_printer=get_default_printer(),
+        retention_hint=retention_hint)
     return _optional_storage_page(
-        '文件传输', '在可信任的局域网内把文件暂存到服务电脑，随后可从这里下载。',
-        _managed_file_rows(folder), '/shared/download', upload=True)
+        '文件中转', '在可信任的局域网内暂存文件；需要长期保留时，可转存到模板库。',
+        _managed_file_rows(folder), 'shared', upload=True,
+        message=request.args.get('message', ''),
+        templates_enabled=config.get('templates_enabled') is True,
+        printers=PRINTERS, default_printer=get_default_printer(),
+        retention_hint=retention_hint)
 
 
 @app.route('/shared/download/<filename>')
@@ -9993,7 +10200,7 @@ def download_shared_file(filename):
     if not can_manage_logs():
         return '文件传输仅允许本机和局域网访问。', 403
     folder = path_manager.get_shared_files_dir()
-    path = safe_child_path(folder, filename)
+    path = _managed_file_path(folder, filename)
     if not path:
         return '非法文件名', 400
     if not os.path.isfile(path):
@@ -10010,10 +10217,14 @@ def templates_page():
         return '模板库仅允许本机和局域网访问。', 403
     folder = path_manager.get_templates_dir()
     os.makedirs(folder, exist_ok=True)
-    _cleanup_managed_folder(folder, config.get('template_retention_days', 0))
+    retention_hint = _managed_retention_summary(
+        config.get('template_retention_days', 0), 0)
     return _optional_storage_page(
-        '常用模板', '模板保存在服务电脑根目录的 templates 文件夹中，可由局域网设备下载。',
-        _managed_file_rows(folder), '/templates/download')
+        '模板库', '长期保留并复用的文件。{} 可从服务电脑本地维护。'.format(retention_hint),
+        _managed_file_rows(folder), 'templates',
+        message=request.args.get('message', ''),
+        printers=PRINTERS, default_printer=get_default_printer(),
+        retention_hint=retention_hint)
 
 
 @app.route('/templates/download/<filename>')
@@ -10024,12 +10235,177 @@ def download_template_file(filename):
     if not can_manage_logs():
         return '模板库仅允许本机和局域网访问。', 403
     folder = path_manager.get_templates_dir()
-    path = safe_child_path(folder, filename)
+    path = _managed_file_path(folder, filename)
     if not path:
         return '非法文件名', 400
     if not os.path.isfile(path):
         return '文件不存在', 404
     return send_from_directory(folder, filename, as_attachment=True)
+
+
+def _utf16_units(value):
+    return len(value.encode('utf-16-le')) // 2
+
+
+def _truncate_utf16_units(value, max_units):
+    return value.encode('utf-16-le')[:max_units * 2].decode(
+        'utf-16-le', errors='ignore')
+
+
+def _move_managed_file(source_folder, destination_folder, filename):
+    """Copy into a unique destination name, then remove the temporary source."""
+    source_path = _managed_file_path(source_folder, filename)
+    if not source_path or not os.path.isfile(source_path):
+        return None, '文件不存在或无法安全访问。'
+    try:
+        budget = min(220, max_upload_filename_length(destination_folder))
+    except (OSError, UnicodeError):
+        return None, '模板目录路径过长，无法安全保存文件。'
+    if budget < 16:
+        return None, '模板目录路径过长，无法安全保存文件。'
+
+    base_name = safe_upload_filename(filename, max_length=budget)
+    if not base_name:
+        return None, '文件名无效，无法转存。'
+    stem, extension = os.path.splitext(base_name)
+    for index in range(1001):
+        suffix = '' if index == 0 else '_{}'.format(index)
+        stem_budget = budget - _utf16_units(extension) - _utf16_units(suffix)
+        if stem_budget < 1:
+            return None, '文件名过长，无法在模板库中创建不重名副本。'
+        candidate_stem = _truncate_utf16_units(stem, stem_budget).rstrip(' .')
+        if not candidate_stem:
+            return None, '文件名过长，无法在模板库中创建不重名副本。'
+        candidate = candidate_stem + suffix + extension
+        destination_path = _managed_file_path(destination_folder, candidate)
+        if not destination_path:
+            return None, '文件名无效，无法转存。'
+        created = False
+        try:
+            with open(destination_path, 'xb') as output:
+                created = True
+                with open(source_path, 'rb') as source:
+                    while True:
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        output.write(chunk)
+            break
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            if created:
+                try:
+                    os.remove(destination_path)
+                except OSError:
+                    pass
+            return None, '转存失败：{}'.format(exc)
+    else:
+        return None, '模板库中同名文件过多，未能转存。'
+
+    try:
+        os.remove(source_path)
+    except OSError as exc:
+        try:
+            os.remove(destination_path)
+        except OSError:
+            pass
+        return None, '模板副本已创建，但中转区原文件无法移除：{}'.format(exc)
+    return candidate, ''
+
+
+def _storage_feature_enabled(storage, config):
+    if storage == 'shared':
+        return config.get('file_transfer_enabled') is True
+    if storage == 'templates':
+        return config.get('templates_enabled') is True
+    return False
+
+
+def _managed_storage_redirect(storage, message):
+    endpoint = 'shared_files_page' if storage == 'shared' else 'templates_page'
+    return redirect(url_for(endpoint, message=message))
+
+
+@app.route('/api/managed-files/<storage>/<filename>/<action>', methods=['POST'])
+def manage_stored_file(storage, filename, action):
+    """Delete, move or print one file from a managed storage folder."""
+    if storage not in ('shared', 'templates') or action not in ('delete', 'move', 'print'):
+        return '无效的文件操作。', 404
+    config = _optional_storage_config()
+    if not _storage_feature_enabled(storage, config):
+        return '对应文件功能未启用。', 404
+    if action == 'move' and (
+            storage != 'shared' or config.get('templates_enabled') is not True):
+        return '模板库功能未启用，无法转存。', 404
+    if not can_manage_logs():
+        return '文件管理仅允许本机和局域网访问。', 403
+    if not hmac.compare_digest(request.form.get('token', '').encode('utf-8'),
+                               SHARED_FILES_TOKEN.encode('ascii')):
+        return '操作页面已过期，请刷新后重试。', 403
+
+    source_folder = (path_manager.get_shared_files_dir() if storage == 'shared'
+                     else path_manager.get_templates_dir())
+    source_path = _managed_file_path(source_folder, filename)
+    if not source_path or not os.path.isfile(source_path):
+        return _managed_storage_redirect(storage, '文件不存在或无法安全访问。')
+
+    if action == 'delete':
+        try:
+            os.remove(source_path)
+        except OSError as exc:
+            return _managed_storage_redirect(storage, '删除失败：{}'.format(exc))
+        return _managed_storage_redirect(storage, '已删除“{}”。'.format(filename))
+
+    if action == 'move':
+        destination_folder = path_manager.get_templates_dir()
+        os.makedirs(destination_folder, exist_ok=True)
+        saved_name, error = _move_managed_file(
+            source_folder, destination_folder, filename)
+        if error:
+            return _managed_storage_redirect(storage, error)
+        return _managed_storage_redirect(
+            storage, '已转存为模板库中的“{}”，不再受文件中转区保留期限影响。'.format(
+                saved_name))
+
+    if not allowed_file(filename):
+        return _managed_storage_redirect(
+            storage, '“{}”的格式暂不支持打印。'.format(filename))
+    printer = request.form.get('printer', '')
+    copies = request.form.get('copies', 1, type=int)
+    duplex = request.form.get('duplex', 1, type=int)
+    papersize = request.form.get('papersize', '9')
+    quality = request.form.get('quality', '600x600')
+    if printer not in PRINTERS:
+        return _managed_storage_redirect(storage, '请选择当前可用的打印机。')
+    if not copies or not 1 <= copies <= 9999 or duplex not in (1, 2, 3):
+        return _managed_storage_redirect(storage, '打印份数或单双面设置无效。')
+    client_info = get_client_info()
+    if not claim_device('print', client_info):
+        return _managed_storage_redirect(
+            storage, '设备正在处理其他打印或扫描任务，请稍后再试。')
+    try:
+        success, print_message, result = _dispatch_file_print(
+            source_path, printer, copies, duplex, papersize, quality)
+        if success:
+            if os.path.splitext(filename)[1].lower() in (
+                    '.jpg', '.jpeg', '.png', '.bmp', '.gif'):
+                try:
+                    PRINT_TASKS.add(printer, filename, result[2])
+                except Exception:
+                    print_message += '（任务状态暂不可用，请查看 Windows 打印队列）'
+            log_print(filename, printer, copies, duplex, papersize, quality, client_info)
+            message = '已提交“{}”：{}。原文件仍保留。'.format(filename, print_message)
+        else:
+            log_print('{} 失败: {}'.format(filename, print_message), printer, copies,
+                      duplex, papersize, quality, client_info)
+            message = '“{}”打印失败：{}'.format(filename, print_message)
+    except Exception as exc:
+        message = '“{}”打印异常：{}'.format(filename, exc)
+        log_print(message, printer, copies, duplex, papersize, quality, client_info)
+    finally:
+        release_device('print')
+    return _managed_storage_redirect(storage, message)
 
 
 def _format_file_size(size):

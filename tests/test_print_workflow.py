@@ -304,12 +304,26 @@ class PrintWorkflowTests(unittest.TestCase):
             config = self.server.load_config()
             config.update(file_transfer_enabled=True, templates_enabled=True)
             self.server.save_config(config)
+            home = self.client.get('/').get_data(as_text=True)
+            self.assertIn('文件中转', home)
+            self.assertIn('模板库', home)
+            self.assertLess(home.index('href="/shared"'),
+                            home.index('href="/templates"'))
+            self.assertLess(home.index('href="/templates"'),
+                            home.index('href="/settings/logs"'))
             uploaded = self.client.post('/shared', data={
                 'token': self.server.SHARED_FILES_TOKEN,
                 'files': (io.BytesIO(b'office file'), '会议资料.txt'),
             }, content_type='multipart/form-data')
             self.assertEqual(uploaded.status_code, 200)
             self.assertIn('会议资料.txt', uploaded.get_data(as_text=True))
+            self.assertIn('drop-zone', uploaded.get_data(as_text=True))
+            self.assertIn('转存到模板库', uploaded.get_data(as_text=True))
+            with patch.object(self.server, 'PRINTERS', []):
+                no_printer_page = self.client.get('/shared').get_data(as_text=True)
+            self.assertIn('未检测到可用打印机', no_printer_page)
+            self.assertIn('class="action-button print" type="submit" disabled',
+                          no_printer_page)
             downloaded = self.client.get('/shared/download/会议资料.txt')
             self.assertEqual(downloaded.status_code, 200)
             self.assertEqual(downloaded.data, b'office file')
@@ -320,9 +334,57 @@ class PrintWorkflowTests(unittest.TestCase):
             page = self.client.get('/templates')
             self.assertEqual(page.status_code, 200)
             self.assertIn('常用表格.xlsx', page.get_data(as_text=True))
+            self.assertIn('action-button delete', page.get_data(as_text=True))
+            self.assertIn('action-button print', page.get_data(as_text=True))
             response = self.client.get('/templates/download/常用表格.xlsx')
             self.assertEqual(response.data, b'template')
             response.close()
+
+            bad_delete = self.client.post(
+                '/api/managed-files/shared/会议资料.txt/delete',
+                data={'token': 'invalid'})
+            self.assertEqual(bad_delete.status_code, 403)
+            self.assertTrue((shared / '会议资料.txt').exists())
+
+            collision = templates / '会议资料.txt'
+            collision.write_bytes(b'existing template')
+            moved = self.client.post(
+                '/api/managed-files/shared/会议资料.txt/move',
+                data={'token': self.server.SHARED_FILES_TOKEN})
+            self.assertEqual(moved.status_code, 302)
+            self.assertFalse((shared / '会议资料.txt').exists())
+            self.assertEqual(collision.read_bytes(), b'existing template')
+            self.assertEqual((templates / '会议资料_1.txt').read_bytes(), b'office file')
+
+            with patch.object(self.server, 'print_photo',
+                              return_value=(True, '已发送到打印机', 123)) as print_photo, \
+                    patch.object(self.server, 'log_print'):
+                printable = shared / '留在中转区.png'
+                printable.write_bytes(self.photo)
+                printed = self.client.post(
+                    '/api/managed-files/shared/留在中转区.png/print',
+                    data={'token': self.server.SHARED_FILES_TOKEN,
+                          'printer': '前台', 'copies': '2'})
+            self.assertEqual(printed.status_code, 302)
+            print_photo.assert_called_once()
+            self.assertEqual(print_photo.call_args.args[0], str(printable))
+            self.assertEqual(print_photo.call_args.args[2], 2)
+            self.assertTrue(printable.exists())
+
+            deleted = self.client.post(
+                '/api/managed-files/templates/常用表格.xlsx/delete',
+                data={'token': self.server.SHARED_FILES_TOKEN})
+            self.assertEqual(deleted.status_code, 302)
+            self.assertFalse((templates / '常用表格.xlsx').exists())
+
+            config['templates_enabled'] = False
+            self.server.save_config(config)
+            unavailable = self.client.post(
+                '/api/managed-files/shared/留在中转区.png/move',
+                data={'token': self.server.SHARED_FILES_TOKEN})
+            self.assertEqual(unavailable.status_code, 404)
+            self.assertTrue((shared / '留在中转区.png').exists())
+
             denied = self.client.get('/shared', headers={
                 'Host': '192.168.1.10:5000'}, environ_overrides={
                     'REMOTE_ADDR': '8.8.8.8'})

@@ -9,8 +9,8 @@ LanPrinting 局域网打印与扫描
 scanned_files   扫描结果。扫描件也可以在网页下载和管理。
 uploads         上传打印时使用的临时文件，不适合长期保存资料。
 runtime         程序文件与运行依赖，请保留完整，不要单独移动其中的文件。
-shared_files    启用文件传输后自动创建，存放从手机或电脑上传的文件。
-templates       启用模板库后自动创建，把常用模板放入其中供局域网下载。
+shared_files    启用文件中转后自动创建，存放从手机或电脑上传的临时文件。
+templates       启用模板库后自动创建，存放长期保留、可重复使用的文件。
 debug.cmd       出现启动问题时运行，显示诊断窗口并写入诊断日志。
 
 首次启动会在本目录自动创建 config.json，默认端口为 5000，
@@ -21,13 +21,15 @@ debug.cmd       出现启动问题时运行，显示诊断窗口并写入诊断�
 
 poppler_enabled                 是否启用 config.json 中指定的 Poppler 路径（默认 false）
 poppler_path                    同时包含 pdftoppm.exe 和 pdfinfo.exe 的 bin 文件夹
-file_transfer_enabled           是否开放局域网文件传输（默认 false）
-file_transfer_retention_days    上传文件保留天数；0 表示不自动清理
-templates_enabled               是否开放局域网模板下载（默认 false）
-template_retention_days         模板保留天数；默认 0 表示不自动清理
+file_transfer_enabled           是否开放局域网文件中转（默认 false）
+file_transfer_retention_days    中转文件保留天数；默认 7，0 表示不自动清理
+templates_enabled               是否开放局域网模板库（默认 false）
+template_retention_days         模板保留天数；默认 0 表示保留到手动删除
 
-文件传输和模板入口不要求账户登录，只在可信任的公司或家庭局域网开启。
-文件传输单次请求最大 100 MB。模板文件由服务电脑放入 templates 文件夹。
+中转和模板页面允许可信任局域网内设备上传、下载、打印、转存和删除，不要求账户登录。
+文件中转单次请求最大 100 MB；后台每 30 分钟检查保留期限。转存到模板库后不再受中转区期限影响。
+模板默认保留到手动删除；只有把 template_retention_days 设为大于 0 才会自动清理。
+网页可直接打印图片、PDF、TXT 和 Office 文档；打印时选择打印机与份数。模板也可直接打印。
 开关请写 JSON 布尔值 true（不加引号）。Windows 路径可写成 C:/Tools/poppler/bin，
 或把反斜杠写成双反斜杠。若首页显示配置文件错误提示，修正根目录 config.json 后刷新。
 

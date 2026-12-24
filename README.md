@@ -81,9 +81,11 @@ Windows 7 SP1 可能需要 Universal C Runtime（UCRT）更新 KB2999226。只�
 
 `poppler_enabled` 与 `poppler_path` 控制 PDF 位图回退是否使用指定 Poppler。启用后，路径要指向同时含有 `pdftoppm.exe` 和 `pdfinfo.exe` 的 `bin` 文件夹，例如 `"poppler_path": "C:/Tools/poppler/Library/bin"`。JSON 中也可用双反斜杠表示路径（例如 `"C:\\Tools\\poppler\\Library\\bin"`）；不能只写单个反斜杠，否则整个 JSON 会解析失败并回退默认设置。`POPPLER_PATH` 环境变量仍可覆盖配置文件路径。改变 Poppler 设置后重启程序。
 
-`file_transfer_enabled` 默认关闭。改为 JSON 布尔值 `true`（不要加引号）并保存后，刷新首页即可看到“文件传输”入口。局域网手机或电脑可以把文件暂存到根目录的 `shared_files` 文件夹，服务电脑也能从该页面下载。单次上传请求最大 100 MB。`file_transfer_retention_days` 设置自动清理天数，设为 `0` 表示不自动清理。该入口对同一私有局域网开放且不要求账户登录，只适合可信任的公司或家庭网络。
+`file_transfer_enabled` 默认关闭。改为 JSON 布尔值 `true`（不要加引号）并保存后，刷新首页即可看到“文件中转”入口。局域网手机或电脑可以把文件暂存到根目录的 `shared_files` 文件夹，并在网页下载、删除或直接打印；支持打印的格式与打印页相同（图片、PDF、TXT 和 Office 文档）。从中转区转存到模板库后，文件会离开临时目录，不再受中转区的保留期限影响。单次上传请求最大 100 MB。`file_transfer_retention_days` 设置自动清理天数，默认 7 天，设为 `0` 表示不自动清理；后台每 30 分钟检查一次。该功能允许可信任局域网内的设备上传、下载、打印和删除文件，不要求账户登录，只适合可信任的公司或家庭网络。
 
-`templates_enabled` 默认关闭。改为 JSON 布尔值 `true`（不要加引号）并保存后，刷新首页即可看到“常用模板”入口。把模板文件放入根目录的 `templates` 文件夹，局域网设备即可浏览和下载。`template_retention_days` 设置自动清理天数，默认 `0` 表示模板不会自动清理。模板库当前由服务电脑本地维护，网页提供下载，不提供远程上传。
+`templates_enabled` 默认关闭。改为 JSON 布尔值 `true`（不要加引号）并保存后，刷新首页即可看到“模板库”入口。把模板文件放入根目录的 `templates` 文件夹，或从文件中转页转存，局域网设备即可下载、打印或从网页删除。`template_retention_days` 设置自动清理天数，默认 `0` 表示模板会一直保留到手动删除；如果设为大于 `0`，后台会按该期限清理。
+
+文件中转页顶部可选择打印机和份数。图片会使用单面、A4、600×600 的默认设置；PDF、Office 和 TXT 使用各自打印程序的默认处理方式。打印只提交任务，最终效果和完成状态仍取决于打印机驱动。
 
 如果配置文件格式错误，首页会显示黄色提示并继续使用默认设置；按提示修正根目录 `config.json` 后刷新页面即可。
 
