@@ -2,8 +2,10 @@
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta
 from contextlib import redirect_stdout
@@ -185,11 +187,11 @@ class PrintWorkflowTests(unittest.TestCase):
         self.server.CONFIG_FILE = str(self.folder / 'config.json')
         self.server._CONFIG_WRITE_NOTICE_SHOWN = False
         config = self.server.load_config()
-        self.assertEqual(config, {'port': 5000, 'scan_retention_days': 7})
+        template = Path(__file__).resolve().parents[1] / 'config.default.json'
+        defaults = json.loads(template.read_text(encoding='utf-8'))
+        self.assertEqual(config, defaults)
         self.assertEqual(json.loads(Path(self.server.CONFIG_FILE).read_text(encoding='utf-8')),
                          config)
-        template = Path(__file__).resolve().parents[1] / 'config.default.json'
-        self.assertEqual(json.loads(template.read_text(encoding='utf-8')), config)
         self.assertEqual(self.server.load_config(), config)
         Path(self.server.CONFIG_FILE).write_text(
             '{"port": 8123, "scan_retention_days": 30, "future_option": true}',
@@ -228,6 +230,91 @@ class PrintWorkflowTests(unittest.TestCase):
                 self.server.set_autostart(True)
                 self.assertEqual(save_registry.call_args.args[-1],
                                  self.server.subprocess.list2cmdline([str(launcher)]))
+
+    def test_poppler_config_requires_explicit_enable_and_valid_bin(self):
+        self.server.CONFIG_FILE = str(self.folder / 'config.json')
+        poppler = self.folder / 'poppler' / 'bin'
+        poppler.mkdir(parents=True)
+        (poppler / 'pdftoppm.exe').touch()
+        (poppler / 'pdfinfo.exe').touch()
+        with patch.dict('os.environ', {'POPPLER_PATH': ''}):
+            self.server.save_config({
+                'port': 5000, 'poppler_enabled': False,
+                'poppler_path': str(poppler)})
+            self.assertNotEqual(self.server.get_poppler_path(), str(poppler))
+            self.server.save_config({
+                'port': 5000, 'poppler_enabled': True,
+                'poppler_path': str(poppler)})
+            self.assertEqual(self.server.get_poppler_path(), str(poppler))
+
+    def test_optional_shared_files_and_templates_are_disabled_by_default_and_private_lan_only(self):
+        self.server.CONFIG_FILE = str(self.folder / 'config.json')
+        shared = self.folder / 'shared_files'
+        templates = self.folder / 'templates'
+        with patch.object(self.server.path_manager, 'get_shared_files_dir',
+                          return_value=str(shared)), \
+                patch.object(self.server.path_manager, 'get_templates_dir',
+                             return_value=str(templates)):
+            self.assertEqual(self.client.get('/shared').status_code, 404)
+            self.assertEqual(self.client.get('/templates').status_code, 404)
+            config = self.server.load_config()
+            config.update(file_transfer_enabled=True, templates_enabled=True)
+            self.server.save_config(config)
+            uploaded = self.client.post('/shared', data={
+                'token': self.server.SHARED_FILES_TOKEN,
+                'files': (io.BytesIO(b'office file'), '会议资料.txt'),
+            }, content_type='multipart/form-data')
+            self.assertEqual(uploaded.status_code, 200)
+            self.assertIn('会议资料.txt', uploaded.get_data(as_text=True))
+            downloaded = self.client.get('/shared/download/会议资料.txt')
+            self.assertEqual(downloaded.status_code, 200)
+            self.assertEqual(downloaded.data, b'office file')
+            downloaded.close()
+
+            templates.mkdir(parents=True, exist_ok=True)
+            (templates / '常用表格.xlsx').write_bytes(b'template')
+            page = self.client.get('/templates')
+            self.assertEqual(page.status_code, 200)
+            self.assertIn('常用表格.xlsx', page.get_data(as_text=True))
+            response = self.client.get('/templates/download/常用表格.xlsx')
+            self.assertEqual(response.data, b'template')
+            response.close()
+            denied = self.client.get('/shared', headers={
+                'Host': '192.168.1.10:5000'}, environ_overrides={
+                    'REMOTE_ADDR': '8.8.8.8'})
+            self.assertEqual(denied.status_code, 403)
+            bad_token = self.client.post('/shared', data={
+                'token': 'invalid',
+                'files': (io.BytesIO(b'should not save'), 'blocked.txt'),
+            }, content_type='multipart/form-data')
+            self.assertEqual(bad_token.status_code, 403)
+
+            def fail_during_save(file_storage, destination):
+                destination.write(b'partial')
+                raise OSError('disk full')
+
+            with patch('werkzeug.datastructures.FileStorage.save', new=fail_during_save):
+                incomplete = self.client.post('/shared', data={
+                    'token': self.server.SHARED_FILES_TOKEN,
+                    'files': (io.BytesIO(b'will not finish'), 'incomplete.txt'),
+                }, content_type='multipart/form-data')
+            self.assertIn('保存失败', incomplete.get_data(as_text=True))
+            self.assertFalse((shared / 'incomplete.txt').exists())
+
+    def test_optional_storage_cleanup_respects_retention_and_disabled_cleanup(self):
+        folder = self.folder / 'shared_files'
+        folder.mkdir()
+        old_file = folder / 'old.txt'
+        recent_file = folder / 'recent.txt'
+        old_file.write_text('old', encoding='utf-8')
+        recent_file.write_text('recent', encoding='utf-8')
+        old_time = time.time() - (9 * 86400)
+        os.utime(str(old_file), (old_time, old_time))
+        self.assertEqual(self.server._cleanup_managed_folder(str(folder), 7), 1)
+        self.assertFalse(old_file.exists())
+        self.assertTrue(recent_file.exists())
+        self.assertEqual(self.server._cleanup_managed_folder(str(folder), 0), 0)
+        self.assertTrue(recent_file.exists())
 
     def test_manual_log_cleanup_keeps_only_requested_records(self):
         self.server.LOG_FILE = str(self.folder / 'print_log.txt')

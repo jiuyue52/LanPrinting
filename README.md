@@ -48,32 +48,50 @@
 
 ## 构建与发布
 
-可在 64 位 Windows 构建机上运行 `.\build-win7.ps1`。脚本使用锁定的 Python 3.8.10 和依赖版本，先运行测试，再由 PyInstaller 生成目录式程序并打包为 `dist\lan-printing-win7-x64.zip`。压缩包解压后只有常用入口和文件夹放在 `LanPrinting` 根目录：双击 `LanPrinting.exe` 启动，`scanned_files` 保存扫描结果，`uploads` 暂存上传文件；程序依赖集中在 `runtime` 文件夹，勿单独移动或删除。`debug.cmd` 用于故障诊断，`使用说明.txt` 提供简明操作说明。上传到 `main` 后，GitHub Actions 也会自动构建同名 ZIP，可从该次工作流的 Artifacts 下载。
+可在 64 位 Windows 构建机上分别运行 `.\build-windows.ps1 -Architecture x64` 和 `.\build-windows.ps1 -Architecture x86`。两个命令使用匹配架构的 Python 3.8.10 和依赖锁，运行测试后用 PyInstaller 生成目录式程序，并输出 `dist\lan-printing-windows-x64.zip` 或 `dist\lan-printing-windows-x86.zip`。推送到 `main` 或手动启动 GitHub Actions 时，工作流会并行构建两种 Windows 产物。在对应构建记录的 Artifacts 中下载 ZIP。旧的 `build-win7.ps1` 仍作为 x64 构建的兼容入口。
 
-### Windows 7 部署
+ZIP 解压后，`LanPrinting.exe` 是启动入口，`scanned_files` 保存扫描结果，`uploads` 暂存打印文件。程序依赖集中在 `runtime` 文件夹，请保留整个 `LanPrinting` 文件夹，不要单独移动或删除 `runtime` 中的文件。`debug.cmd` 用于故障诊断，`使用说明.txt` 提供简明操作说明。便携包不会附带可覆盖用户设置的 `config.json`。
 
-下载 Actions 的 `lan-printing-win7-x64.zip`，完整解压后双击 `LanPrinting\LanPrinting.exe`。这是目录式便携包：目标电脑不需要另装 Python，也不需要逐个安装项目依赖。请将整个 `LanPrinting` 文件夹留在有写入权限且长期保留的位置；配置、扫描件和上传文件都保存在这个文件夹中。
+### Windows 部署与兼容范围
 
-首次启动会自动在根目录生成 `config.json`，内容默认如下：
+Windows x64 电脑使用 `lan-printing-windows-x64.zip`，Windows x86 电脑使用 `lan-printing-windows-x86.zip`。目标电脑不需要另装 Python 或逐个安装项目依赖。首次启动会在 `LanPrinting` 根目录生成 `config.json`，扫描件、上传文件和可选文件区也都保存在这里。请把整个目录放在有写入权限且会长期保留的位置。
+
+项目继续以 Windows 7 SP1 为兼容目标，同时面向 Windows 10/11 等较新 Windows 设备。构建机上的测试和包内自检不能替代真实 Win7 设备验证。当前没有在 Win7 实机上确认打印机、扫描仪和 Poppler 的兼容情况。x64 产物用于 64 位 Windows。x86 产物由 32 位 Python 构建，面向 32 位 Windows，也可在 64 位 Windows 上运行。
+
+Windows 7 SP1 可能需要 Universal C Runtime（UCRT）更新 KB2999226。只有系统尚未安装时才需要安装并按系统提示重启。Windows 10/11 已包含 UCRT。此项目使用 PyInstaller 4.10。PyInstaller 文档提到 Windows 7 可能可运行，但不属于其官方支持范围，因此这里把 Win7 作为项目兼容目标，不宣称获得 PyInstaller 官方 Win7 支持。
+
+升级时请先退出旧程序，保留根目录已有的 `config.json`、`scanned_files` 和 `uploads`，再替换程序文件。可选启用文件传输或模板库时，升级也请保留 `shared_files` 或 `templates` 文件夹。
+
+### 配置文件
+
+首次启动生成的 `config.json` 使用下面的默认值。托盘菜单可修改端口和扫描文件保留时长。其余项目可在退出程序后用文本编辑器修改，保存后重新启动。
 
 ```json
 {
   "port": 5000,
-  "scan_retention_days": 7
+  "scan_retention_days": 7,
+  "poppler_enabled": false,
+  "poppler_path": "",
+  "file_transfer_enabled": false,
+  "file_transfer_retention_days": 7,
+  "templates_enabled": false,
+  "template_retention_days": 0
 }
 ```
 
-目前支持的配置项只有 `port`（网页服务端口）和 `scan_retention_days`（扫描文件保留天数）。普通使用不需要手动创建或编辑配置；可通过托盘菜单调整端口和扫描保留时长。更改端口后需要退出并重新启动程序。升级时保留根目录已有的 `config.json`、`scanned_files` 和 `uploads`，只替换程序文件；发布包不会包含一个会覆盖用户设置的 `config.json`。PDF 回退打印使用的 Poppler 路径通过单独的 `POPPLER_PATH` 环境变量设置，不是 `config.json` 配置项。
+`poppler_enabled` 与 `poppler_path` 控制 PDF 位图回退是否使用指定 Poppler。启用后，路径要指向同时含有 `pdftoppm.exe` 和 `pdfinfo.exe` 的 `bin` 文件夹，例如 `"poppler_path": "C:/Tools/poppler/Library/bin"`。JSON 中也可用双反斜杠表示路径。`POPPLER_PATH` 环境变量仍可覆盖配置文件路径。改变 Poppler 设置后重启程序。
 
-目标系统是 Windows 7 SP1 x64，并需要 Universal C Runtime（UCRT）。KB2999226 是给旧版 Windows 提供 UCRT 的更新；Win7 SP1 上可能已由 Windows Update 安装。只有系统尚未安装时才需要安装该更新，按微软说明完成后重启电脑。Windows 10/11 已包含 UCRT，不用为本程序单独安装 KB2999226。
+`file_transfer_enabled` 默认关闭。改为 `true` 后，首页出现“文件传输”入口。局域网手机或电脑可以把文件暂存到根目录的 `shared_files` 文件夹，服务电脑也能从该页面下载。单次上传请求最大 100 MB。`file_transfer_retention_days` 设置自动清理天数，设为 `0` 表示不自动清理。该入口对同一私有局域网开放且不要求账户登录，只适合可信任的公司或家庭网络。
 
-PyInstaller 是将 Python 程序和依赖打包成可执行文件的工具；这个包使用 PyInstaller 4.10。该版本的 Windows 文档说明 Windows 7 理论上可能运行，但不在官方支持范围内。这表示在 Win7 上运行需要实际验证，并不等于程序一定无法启动。此项目会继续以 Win7 SP1 x64 为兼容目标，但不会把此目标说成 PyInstaller 官方支持的平台。
+`templates_enabled` 默认关闭。改为 `true` 后，首页出现“常用模板”入口。把模板文件放入根目录的 `templates` 文件夹，局域网设备即可浏览和下载。`template_retention_days` 设置自动清理天数，默认 `0` 表示模板不会自动清理。模板库当前由服务电脑本地维护，网页提供下载，不提供远程上传。
+
+发布包包含 `runtime\config.default.json` 作为默认值参考。用户配置始终保存在根目录的 `config.json`。老配置缺少新增选项时，程序会补用默认值，不会覆盖已有设置。
 
 ### PDF 与 Poppler
 
 Poppler 是一组 PDF 转换工具。多数情况下程序会优先交给浏览器、Adobe Reader 或系统默认 PDF 阅读器打印，不会用到 Poppler；只有这些路径不可用而启动 PDF 转高分辨率位图的备用方案时，才需要它。这个 Windows 包没有附带 Poppler。
 
-如需该备用方案，可准备包含 `pdftoppm.exe` 和 `pdfinfo.exe` 的 Poppler `bin` 文件夹，并在启动程序前设置 `POPPLER_PATH` 指向这个文件夹。请将 LanPrinting 解压到当前用户有写入权限、且会长期保留的位置（例如用户目录下的文件夹），因为程序会在其目录中保存配置和临时文件。下面的路径只是示例，需替换成实际的 Poppler `bin` 文件夹；启动时仍运行 LanPrinting 根目录的入口程序：
+如需该备用方案，可准备包含 `pdftoppm.exe` 和 `pdfinfo.exe` 的 Poppler `bin` 文件夹，再在 `config.json` 中把 `poppler_enabled` 改为 `true`，并将 `poppler_path` 设置为该 `bin` 文件夹。程序重启后读取设置。下面也给出通过 `POPPLER_PATH` 环境变量设置的方式，该环境变量优先于配置文件。
 
 ```powershell
 $env:POPPLER_PATH = "$env:USERPROFILE\Tools\poppler\Library\bin"
@@ -81,7 +99,7 @@ Set-Location "$env:USERPROFILE\LanPrinting"
 .\LanPrinting.exe
 ```
 
-设置环境变量后要重新启动 LanPrinting 才会读取。Poppler 只供 PDF 位图回退使用；下载某个较新的 Poppler 压缩包不代表它已在 Win7 上验证。
+Poppler 只供 PDF 位图回退使用。下载较新的 Poppler 压缩包不代表它已在 Win7 上验证。
 
 ### 打印机显示和能力
 
@@ -113,7 +131,7 @@ Web 页面需要支持 Fetch API 的现代浏览器；IE 11 不支持页面所�
 
 ## 本分支验证范围
 
-- Windows x64 Python 3.8.10 环境中，31 项自动化测试通过，2 项符号链接测试因当前权限跳过；主程序自检通过。
+- Windows x64 与 x86 Python 3.8.10 环境各运行 34 项自动化测试，其中 32 项通过，2 项符号链接测试因当前权限跳过。两种架构均已完成构建、PE 架构核对和压缩包内程序自检。
 - 图片打印逻辑还在 Microsoft Print to PDF 上做过 GDI 检查；这不等同于公司 Win7 实机或实体打印机验证。
 - 当前没有在 Windows 7 实机或连接打印机、扫描仪的环境中验证本分支；Win7 运行结果仍需在目标电脑上确认。
 - 托盘的静态 IP / DHCP 项目会打开 Windows 网卡设置页，由用户按公司网络参数手动设置。程序不会猜网关或子网掩码，也不会自动修改网卡。根目录 `LanPrinting.exe` 启动时不会创建可见控制台；通过托盘重新打开控制台仍可能受 Windows Terminal 宿主影响。

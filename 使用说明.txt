@@ -9,20 +9,35 @@ LanPrinting 局域网打印与扫描
 scanned_files   扫描结果。扫描件也可以在网页下载和管理。
 uploads         上传打印时使用的临时文件，不适合长期保存资料。
 runtime         程序文件与运行依赖，请保留完整，不要单独移动其中的文件。
+shared_files    启用文件传输后自动创建，存放从手机或电脑上传的文件。
+templates       启用模板库后自动创建，把常用模板放入其中供局域网下载。
 debug.cmd       出现启动问题时运行，显示诊断窗口并写入诊断日志。
 
 首次启动会在本目录自动创建 config.json，默认端口为 5000，
 扫描文件默认保留 7 天。可以通过托盘菜单调整设置，无需手动编辑。
 下载扫描文件会取走对应源文件，扫描文件也会按保留时长自动清理。
 
+更多设置可在退出程序后编辑 config.json，再重新启动：
+
+poppler_enabled                 是否启用 config.json 中指定的 Poppler 路径（默认 false）
+poppler_path                    同时包含 pdftoppm.exe 和 pdfinfo.exe 的 bin 文件夹
+file_transfer_enabled           是否开放局域网文件传输（默认 false）
+file_transfer_retention_days    上传文件保留天数；0 表示不自动清理
+templates_enabled               是否开放局域网模板下载（默认 false）
+template_retention_days         模板保留天数；默认 0 表示不自动清理
+
+文件传输和模板入口不要求账户登录，只在可信任的公司或家庭局域网开启。
+文件传输单次请求最大 100 MB。模板文件由服务电脑放入 templates 文件夹。
+
 升级时请先退出旧程序，保留原有 config.json、scanned_files 和 uploads，
 再替换 LanPrinting.exe、runtime、debug.cmd 和本说明。
+如果已经启用相关功能，也保留 shared_files 和 templates。
 压缩包不附带可覆盖现有配置的 config.json。
 
-本包以 Windows 7 SP1 x64 为兼容目标，Windows 10/11 也可使用。
-Win7 需要系统具备 Universal C Runtime。详情请访问下面的项目主页，
-查看 README 中的 Windows 7 部署说明。
-当前尚未在 Windows 7 实机及实体打印机、扫描仪组合上验证，
+Windows x64 电脑使用 x64 压缩包；Windows x86 电脑使用 x86 压缩包。
+项目以 Windows 7 SP1 为兼容目标，也面向较新的 Windows 设备。
+Windows 7 可能需要 Universal C Runtime 更新 KB2999226；如果系统已安装，
+无需重复安装。当前尚未在 Windows 7 实机及实体打印机、扫描仪组合上验证，
 请在目标设备确认。
 
 项目主页

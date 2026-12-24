@@ -436,12 +436,21 @@ class PathManager:
         return self.get_data_path('uploads')
     def get_scan_dir(self):
         return self.get_data_path('scanned_files')
+    def get_shared_files_dir(self):
+        return self.get_data_path('shared_files')
+    def get_templates_dir(self):
+        return self.get_data_path('templates')
     def get_executable_name(self):
         return os.path.basename(sys.executable) if self._is_packaged else os.path.basename(sys.argv[0])
     def ensure_data_dirs(self):
         try:
             os.makedirs(self.get_upload_dir(), exist_ok=True)
             os.makedirs(self.get_scan_dir(), exist_ok=True)
+            config = load_config()
+            if config.get('file_transfer_enabled') is True:
+                os.makedirs(self.get_shared_files_dir(), exist_ok=True)
+            if config.get('templates_enabled') is True:
+                os.makedirs(self.get_templates_dir(), exist_ok=True)
             return True
         except Exception as e:
             print(f"创建数据目录失败: {e}")
@@ -464,7 +473,8 @@ def get_launch_command(arguments=None):
 
 def get_poppler_path():
     """确定用于 pdf2image 的 poppler 可执行文件路径。
-    优先级：环境变量 `POPPLER_PATH` -> path_manager 中配置（若有）-> 打包内置目录 -> 项目相对 `third_party/poppler`。
+    优先级：环境变量 `POPPLER_PATH` -> 启用时的 config.json 路径 ->
+    打包内置目录 -> 项目相对 `third_party/poppler`。
     返回 None 表示使用系统 PATH 查找。
     """
     try:
@@ -473,15 +483,18 @@ def get_poppler_path():
         if env_path and os.path.isdir(env_path):
             return env_path
 
-        # 2. path_manager 支持（如果实现了此方法）
-        try:
-            pm_path = getattr(path_manager, 'get_poppler_path', None)
-            if pm_path:
-                p = pm_path()
-                if p and os.path.isdir(p):
-                    return p
-        except Exception:
-            pass
+        # 2. Only use a manually configured Poppler directory when enabled.
+        config_loader = globals().get('load_config')
+        config = config_loader() if callable(config_loader) else {}
+        if config.get('poppler_enabled') is True:
+            configured_path = config.get('poppler_path', '')
+            if isinstance(configured_path, str) and configured_path.strip():
+                configured_path = os.path.expandvars(
+                    os.path.expanduser(configured_path.strip()))
+                if (os.path.isdir(configured_path)
+                        and os.path.isfile(os.path.join(configured_path, 'pdftoppm.exe'))
+                        and os.path.isfile(os.path.join(configured_path, 'pdfinfo.exe'))):
+                    return configured_path
 
         # 3. PyInstaller 打包时资源会解压到 sys._MEIPASS
         base = None
@@ -508,16 +521,6 @@ def get_poppler_path():
         pass
     return None
 
-
-# 在程序启动时打印 poppler 路径检测结果，便于调试和确认
-try:
-    _detected_poppler = get_poppler_path()
-    if _detected_poppler:
-        print(f"Poppler path detected: {_detected_poppler}")
-    else:
-        print("Poppler path not detected: will use system PATH or pdf2image default")
-except Exception as _e:
-    print(f"检测 Poppler 路径时出错: {_e}")
 
 # 其他启动时诊断信息，便于快速确认运行环境
 def _safe_console_text(value):
@@ -844,6 +847,32 @@ def periodic_scan_cleanup():
             print(f"扫描文件清理异常: {e}")
         time.sleep(1800)  # 每30分钟检查一次
 
+
+def periodic_optional_storage_cleanup():
+    """按配置清理可选的文件传输区和模板目录。"""
+    while True:
+        try:
+            config = load_config()
+            if config.get('file_transfer_enabled') is True:
+                _cleanup_managed_folder(
+                    path_manager.get_shared_files_dir(),
+                    config.get('file_transfer_retention_days', 7))
+            if config.get('templates_enabled') is True:
+                _cleanup_managed_folder(
+                    path_manager.get_templates_dir(),
+                    config.get('template_retention_days', 0))
+        except Exception as exc:
+            print("可选文件目录清理失败: {}".format(exc))
+        time.sleep(1800)
+
+
+def start_optional_storage_cleanup():
+    if getattr(start_optional_storage_cleanup, '_started', False):
+        return
+    threading.Thread(target=periodic_optional_storage_cleanup, daemon=True).start()
+    start_optional_storage_cleanup._started = True
+
+
 def monitor_service_health():
     """监控服务健康状态，发现异常时自动重启 - 优化性能版本"""
     
@@ -911,7 +940,16 @@ def monitor_service_health():
 
 # 使用路径管理器获取配置文件路径
 CONFIG_FILE = path_manager.get_config_path()
-DEFAULT_CONFIG = {'port': 5000, 'scan_retention_days': 7}
+DEFAULT_CONFIG = {
+    'port': 5000,
+    'scan_retention_days': 7,
+    'poppler_enabled': False,
+    'poppler_path': '',
+    'file_transfer_enabled': False,
+    'file_transfer_retention_days': 7,
+    'templates_enabled': False,
+    'template_retention_days': 0,
+}
 _CONFIG_WRITE_NOTICE_SHOWN = False
 
 def load_config():
@@ -2442,6 +2480,7 @@ app = Flask(__name__, static_folder=None)
 app.secret_key = secrets.token_bytes(32)
 PORT_SETTINGS_TOKEN = secrets.token_hex(32)
 LOG_SETTINGS_TOKEN = secrets.token_hex(32)
+SHARED_FILES_TOKEN = secrets.token_hex(32)
 
 # 配置静态文件路由 - 用于提供本地 Bootstrap 文件
 @app.route('/static/<path:filename>')
@@ -3509,7 +3548,34 @@ HTML = '''
         .mode-bar .btn-primary, #printButton, #scanButton.btn-primary {background:#205cce;border-color:#205cce;color:white}
         .form-select, .form-control {min-height:44px;border-radius:9px;border-color:#d5dfed;font-size:16px}
         .form-label {font-weight:600;color:#243f60;margin-bottom:7px;font-size:.94rem}
+        /* 打印和扫描共用同一套设置网格，避免 Bootstrap 行负边距造成错位。 */
+        .settings-grid {
+            display:grid;
+            grid-template-columns:repeat(12, minmax(0, 1fr));
+            gap:16px;
+            margin:0;
+        }
+        .settings-grid > [class*="col-"] {
+            width:auto;
+            max-width:none;
+            padding:0;
+            min-width:0;
+        }
+        .settings-grid > .col-md-2 {grid-column:span 2}
+        .settings-grid > .col-md-3 {grid-column:span 3}
+        .settings-grid > .col-md-4 {grid-column:span 4}
+        .settings-grid > .col-md-5 {grid-column:span 5}
+        .settings-grid > .col-md-6 {grid-column:span 6}
+        .settings-grid > .col-12 {grid-column:1 / -1}
+        .settings-grid .form-label {
+            min-height:38px;
+            display:flex;
+            align-items:center;
+            flex-wrap:wrap;
+        }
         #printForm .print-field {min-width:0}
+        #scanForm .settings-grid + .settings-grid {margin-top:14px}
+        #scanForm .settings-grid .form-text {min-height:20px}
         .file-drop-area {padding:26px 14px;margin:0;border-radius:14px}
         .file-drop-area h5 {font-size:1rem;font-weight:600;color:#244b83}
         .file-drop-area svg {color:#2563cf;margin-bottom:9px}
@@ -3521,7 +3587,7 @@ HTML = '''
         .card-header h5 {color:#213c5d}
         #scannedFilesList .table td:nth-child(2) {min-width:155px;max-width:360px}
         #scannedFilesList input[type=checkbox] {width:18px;height:18px;accent-color:#205cce}
-        @media (max-width: 767.98px) {
+        @media (max-width: 991.98px) {
             .app-head {margin-bottom:16px}
             .app-tools {width:100%;gap:8px}
             .app-tools .mode-bar {width:auto;flex:1}
@@ -3529,8 +3595,13 @@ HTML = '''
             .mode-bar {width:100%}
             .mode-bar .btn {flex:1;min-height:44px}
             #printButton {width:100%}
-            #printForm .print-field:nth-of-type(2), #printForm .print-field:nth-of-type(3),
-            #printForm .print-field:nth-of-type(4), #printForm .print-field:nth-of-type(5) {width:50%}
+            .settings-grid {grid-template-columns:repeat(2, minmax(0, 1fr));gap:14px}
+            .settings-grid > [class*="col-"] {grid-column:span 1}
+            .settings-grid > .col-12 {grid-column:1 / -1}
+            .scan-settings-grid > .col-md-6,
+            .scan-settings-grid > .col-md-5,
+            .scan-settings-grid > .scan-scheme-field {grid-column:1 / -1}
+            .settings-grid .form-label {min-height:44px}
             #printForm .form-select {padding-left:9px;padding-right:26px;background-position:right 6px center;font-size:16px}
             #scanTab .card-body, #scanTab .card-header {padding:12px}
             #scannedFilesList .table, #scannedFilesList tbody {display:block;width:100%}
@@ -3545,6 +3616,12 @@ HTML = '''
             #scannedFilesList .btn-group .btn {flex:1 1 auto;padding:6px 5px;font-size:13px}
             #scannedFilesList > .card {box-shadow:none}
             .file-drop-area {padding:18px 10px}
+        }
+        @media (max-width: 420px) {
+            .settings-grid {grid-template-columns:1fr}
+            .settings-grid > [class*="col-"],
+            .settings-grid > .col-12 {grid-column:1 / -1}
+            .settings-grid .form-label {min-height:0}
         }
         @media (prefers-reduced-motion: reduce) { .tab-content {animation:none} }
     </style>
@@ -3583,13 +3660,22 @@ HTML = '''
             日志管理
         </a>
         {% endif %}
+        {% if file_transfer_enabled %}
+        <a class="log-link" href="/shared">文件传输</a>
+        {% endif %}
+        {% if templates_enabled %}
+        <a class="log-link" href="/templates">常用模板</a>
+        {% endif %}
         </div>
     </header>
 
     <!-- 打印管理内容 -->
     <div class="tab-content" id="printTab" style="display: none;">
         <div class="main-content">
-            <form method="post" enctype="multipart/form-data" class="row g-3 mb-4" id="printForm">
+            <section class="card mb-4">
+                <div class="card-header bg-light"><h5 class="mb-0">打印设置</h5></div>
+                <div class="card-body">
+            <form method="post" enctype="multipart/form-data" class="settings-grid" id="printForm">
                 <input type="hidden" name="action" value="print">
                 <input type="hidden" name="device_name" id="deviceNameField" value="">
                 <div class="col-md-6 print-field">
@@ -3684,12 +3770,14 @@ HTML = '''
                     </div>
                 </div>
                 <div class="col-12 text-end print-submit-row">
-                    <button type="submit" class="btn btn-primary px-4" id="printButton" {% if not printers %}disabled{% endif %}>上传并打印</button>
+                    <button type="submit" class="btn btn-primary w-100" id="printButton" {% if not printers %}disabled{% endif %}>上传并打印</button>
                 </div>
                 <div class="col-12">
                     <div id="printSubmitStatus" class="small text-muted" role="status" aria-live="polite"></div>
                 </div>
             </form>
+                </div>
+            </section>
 
             <section class="card mb-4" aria-labelledby="systemPrintQueueTitle">
                 <div class="card-body">
@@ -3803,7 +3891,7 @@ HTML = '''
                 </div>
                 <div class="card-body">
                     <form id="scanForm">
-                      <div class="row g-3">
+                      <div class="settings-grid scan-settings-grid">
                         <div class="col-md-6">
                             <label class="form-label">选择扫描仪 
                                   <button type="button" class="btn btn-sm inline-refresh-btn" onclick="refreshScannerList()" title="刷新扫描仪列表">
@@ -3820,8 +3908,8 @@ HTML = '''
                         <div class="col-md-3">
                             <label class="form-label">扫描格式</label>
                             <select name="format" class="form-select" id="formatSelect" spellcheck="false">
-                                <option value="JPEG" selected>JPEG（默认，自动压缩）</option>
-                                <option value="PNG">PNG（无损，文件较大）</option>
+                                <option value="JPEG" selected>JPEG（自动压缩）</option>
+                                <option value="PNG">PNG（无损）</option>
                             </select>
                         </div>
                         <div class="col-md-3">
@@ -3832,13 +3920,13 @@ HTML = '''
                             </select>
                         </div>
                     </div>
-                    <div class="row g-3 mt-1">
-                        <div class="col-md-3">
+                    <div class="settings-grid scan-settings-grid">
+                        <div class="col-md-3 scan-scheme-field">
                             <label class="form-label">扫描方案</label>
                             <select name="scheme" class="form-select" id="scanSchemeSelect" spellcheck="false">
-                                <option value="auto" selected>自动（推荐，依次尝试）</option>
-                                <option value="wia">WIA 静默（速度快，连续进纸）</option>
-                                <option value="vbs">VBS 兼容（老设备/换电脑）</option>
+                                <option value="auto" selected>自动（推荐）</option>
+                                <option value="wia">WIA 静默（快速）</option>
+                                <option value="vbs">VBS（兼容）</option>
                                 <option value="scanimage">scanimage（SANE/Linux）</option>
                             </select>
                         </div>
@@ -3854,16 +3942,17 @@ HTML = '''
                         <div class="col-md-2">
                             <label class="form-label">JPEG品质</label>
                             <select name="jpeg_quality" class="form-select" id="scanJpegQualitySelect" spellcheck="false">
-                                <option value="60">60（文件最小）</option>
-                                <option value="75">75（推荐）</option>
-                                <option value="85" selected>85（默认，较清晰）</option>
-                                <option value="95">95（最清晰）</option>
+                                <option value="60">60（较小）</option>
+                                <option value="75">75（均衡）</option>
+                                <option value="85" selected>85（默认）</option>
+                                <option value="95">95（清晰）</option>
                             </select>
                         </div>
                         <div class="col-md-5">
-                            <label class="form-label">批次名称 <small class="text-muted">（留空自动生成 日期_时间）</small></label>
+                            <label class="form-label" for="scanBatchNameInput">批次名称</label>
                             <input type="text" name="batch_name" class="form-control" id="scanBatchNameInput"
-                                   placeholder="例如：合同（留空则 scan_日期_时间）" spellcheck="false" maxlength="64">
+                                   placeholder="例如：合同、报销材料" spellcheck="false" maxlength="64">
+                            <div class="form-text text-muted">留空时按日期与时间自动命名。</div>
                         </div>
                       </div>
                     </form>
@@ -3871,7 +3960,7 @@ HTML = '''
                     <!-- 开始扫描按钮：独占一行，横向占满 -->
                     <div class="mt-3">
                         <button type="button" class="btn btn-primary w-100" id="scanButton"
-                                onclick="startScan()" style="font-size: 1.25rem; padding: 0.85rem 1rem;">
+                                onclick="startScan()">
                              开始扫描
                         </button>
                     </div>
@@ -9460,7 +9549,9 @@ def upload_file():
                                 printer_caps=printer_caps, default_printer=default_printer,
                                 env_status=env_status, current_port=current_port,
                                 port_from_config=port_from_config,
-                                show_log_settings=can_manage_logs())
+                                show_log_settings=can_manage_logs(),
+                                file_transfer_enabled=load_config().get('file_transfer_enabled') is True,
+                                templates_enabled=load_config().get('templates_enabled') is True)
  
 def _port_settings_page(message='', is_error=False):
     """Render the loopback-only port settings form."""
@@ -9653,6 +9744,266 @@ button{width:100%}}
             .replace('__NOTICE__', notice)
             .replace('__TOKEN__', LOG_SETTINGS_TOKEN)
             .replace('__ROWS__', rows))
+
+
+def _optional_storage_config():
+    return load_config()
+
+
+def _managed_file_rows(folder):
+    rows = []
+    try:
+        for name in os.listdir(folder):
+            path = safe_child_path(folder, name)
+            if not path or not os.path.isfile(path):
+                continue
+            stat = os.stat(path)
+            rows.append({
+                'name': name,
+                'size': stat.st_size,
+                'modified': datetime.fromtimestamp(stat.st_mtime).strftime('%Y-%m-%d %H:%M'),
+            })
+    except OSError:
+        pass
+    return sorted(rows, key=lambda row: row['modified'], reverse=True)
+
+
+def _cleanup_managed_folder(folder, retention_days):
+    try:
+        retention_days = int(retention_days)
+    except (TypeError, ValueError):
+        return 0
+    if retention_days <= 0 or not os.path.isdir(folder):
+        return 0
+    cutoff = time.time() - retention_days * 86400
+    removed = 0
+    try:
+        for name in os.listdir(folder):
+            path = safe_child_path(folder, name)
+            if path and os.path.isfile(path):
+                try:
+                    if os.path.getmtime(path) < cutoff:
+                        os.remove(path)
+                        removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return removed
+
+
+def _optional_storage_page(title, description, rows, download_prefix,
+                           upload=False, message=''):
+    notice = '<p class="notice">{}</p>'.format(html.escape(message)) if message else ''
+    items = []
+    for row in rows:
+        name = row['name']
+        encoded = urllib.parse.quote(name, safe='')
+        items.append(
+            '<li><div><a class="filename" href="{}/{}">{}</a>'
+            '<small>{} · {}</small></div><a class="download" href="{}/{}" download>下载</a></li>'
+            .format(download_prefix, encoded, html.escape(name),
+                    _format_file_size(row['size']), html.escape(row['modified']),
+                    download_prefix, encoded))
+    if not items:
+        items.append('<li class="empty">这里还没有文件。</li>')
+    upload_form = ''
+    if upload:
+        upload_form = '''<form class="upload" method="post" enctype="multipart/form-data">
+<input type="hidden" name="token" value="__TOKEN__">
+<label for="files">选择要共享的文件</label>
+<input id="files" name="files" type="file" multiple required>
+<button type="submit">上传文件</button>
+<p id="uploadStatus" role="status" aria-live="polite"></p>
+<small>单次请求总大小上限 100 MB。上传完成后，服务电脑根目录的 shared_files 文件夹会出现文件。</small>
+</form>
+<script>
+document.querySelector('.upload').addEventListener('submit', function(event) {
+    event.preventDefault();
+    var form = event.currentTarget, button = form.querySelector('button');
+    var status = document.getElementById('uploadStatus');
+    var files = form.querySelector('input[type="file"]').files;
+    var total = Array.from(files).reduce(function(sum, file) { return sum + file.size; }, 0);
+    if (total >= 100 * 1024 * 1024) {
+        status.textContent = '文件总大小超过单次上传限制，请分批上传。';
+        return;
+    }
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', '/shared');
+    button.disabled = true;
+    status.textContent = '正在上传…';
+    xhr.upload.onprogress = function(progress) {
+        if (progress.lengthComputable) {
+            status.textContent = '正在上传 ' + Math.round(progress.loaded / progress.total * 100) + '%';
+        }
+    };
+    xhr.onload = function() {
+        if (xhr.status === 200) {
+            document.open();
+            document.write(xhr.responseText);
+            document.close();
+        } else {
+            button.disabled = false;
+            status.textContent = xhr.status === 413
+                ? '文件总大小超过单次上传限制，请分批上传。'
+                : '上传未完成，请刷新页面后重试。';
+        }
+    };
+    xhr.onerror = function() {
+        button.disabled = false;
+        status.textContent = '网络连接中断，请先查看列表确认文件是否已收到。';
+    };
+    xhr.send(new FormData(form));
+});
+</script>'''.replace('__TOKEN__', SHARED_FILES_TOKEN)
+    page = '''<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__ · LanPrinting</title><style>
+*{box-sizing:border-box}body{margin:0;padding:20px;background:#f1f5fb;color:#172033;
+font:16px/1.6 "Segoe UI",Arial,sans-serif}
+main{max-width:760px;margin:4vh auto;padding:24px;background:#fff;border:1px solid #e5eaf2;
+border-radius:16px;box-shadow:0 14px 42px #17203314}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:1.35rem;margin:0}p{color:#526078}a{color:#205cce;text-decoration:none}
+a,button{min-height:42px;display:inline-flex;align-items:center}
+ul{list-style:none;padding:0;margin:16px 0}li{display:flex;align-items:center;justify-content:space-between;
+gap:12px;padding:12px 0;border-bottom:1px solid #e5eaf2;min-width:0}
+li>div{min-width:0}.filename{display:block;overflow-wrap:anywhere;word-break:break-word}
+small{display:block;color:#64748b;margin-top:3px}.download,button{border-radius:9px;padding:8px 13px;
+border:1px solid #cbd5e1;background:#f8fafc;color:#244b83;font:inherit}
+.download{flex-shrink:0;white-space:nowrap;justify-content:center}
+.upload{margin:18px 0;padding:16px;background:#f8faff;border:1px solid #e1e7f1;border-radius:12px}
+.upload label{display:block;font-weight:600;margin-bottom:8px}.upload input{display:block;max-width:100%;margin:8px 0 12px}
+.upload button{background:#205cce;color:white;border:0;cursor:pointer}.upload small{margin-top:10px}
+.empty{color:#64748b}@media(max-width:600px){body{padding:10px}main{margin:2vh auto;padding:17px}
+li{align-items:flex-start}button{width:100%;justify-content:center}}
+</style></head><body><main><header><h1>__TITLE__</h1><a href="/">返回首页</a></header>
+<p>__DESCRIPTION__</p>__NOTICE____UPLOAD__<ul>__ROWS__</ul></main></body></html>'''
+    return (page.replace('__TITLE__', html.escape(title))
+            .replace('__DESCRIPTION__', html.escape(description))
+            .replace('__NOTICE__', notice)
+            .replace('__UPLOAD__', upload_form)
+            .replace('__ROWS__', ''.join(items)))
+
+
+@app.route('/shared', methods=['GET', 'POST'])
+def shared_files_page():
+    config = _optional_storage_config()
+    if config.get('file_transfer_enabled') is not True:
+        return '文件传输功能未启用。', 404
+    if not can_manage_logs():
+        return '文件传输仅允许本机和局域网访问。', 403
+    folder = path_manager.get_shared_files_dir()
+    os.makedirs(folder, exist_ok=True)
+    _cleanup_managed_folder(folder, config.get('file_transfer_retention_days', 7))
+    message = ''
+    if request.method == 'POST':
+        if not hmac.compare_digest(request.form.get('token', '').encode('utf-8'),
+                                   SHARED_FILES_TOKEN.encode('ascii')):
+            return '上传页面已过期，请刷新后重试。', 403
+        uploaded = [item for item in request.files.getlist('files') if item.filename]
+        if not uploaded:
+            message = '请选择至少一个文件。'
+        else:
+            saved, failed = 0, 0
+            for item in uploaded:
+                budget = min(220, max_upload_filename_length(folder))
+                name = safe_upload_filename(item.filename, max_length=budget)
+                if not name:
+                    failed += 1
+                    continue
+                stem, extension = os.path.splitext(name)
+                for index in range(101):
+                    candidate = name if index == 0 else '{}_{}{}'.format(stem, index, extension)
+                    target = safe_child_path(folder, candidate)
+                    if not target:
+                        failed += 1
+                        break
+                    created = False
+                    try:
+                        with open(target, 'xb') as output:
+                            created = True
+                            item.save(output)
+                        saved += 1
+                        break
+                    except FileExistsError:
+                        continue
+                    except OSError:
+                        if created:
+                            try:
+                                os.remove(target)
+                            except OSError:
+                                pass
+                        failed += 1
+                        break
+                else:
+                    failed += 1
+            message = '已上传 {} 个文件。'.format(saved)
+            if failed:
+                message += '另有 {} 个文件因名称冲突或保存失败未能上传。'.format(failed)
+        rows = _managed_file_rows(folder)
+        return _optional_storage_page(
+            '文件传输', '在可信任的局域网内把文件暂存到服务电脑，随后可从这里下载。',
+            rows, '/shared/download', upload=True, message=message)
+    return _optional_storage_page(
+        '文件传输', '在可信任的局域网内把文件暂存到服务电脑，随后可从这里下载。',
+        _managed_file_rows(folder), '/shared/download', upload=True)
+
+
+@app.route('/shared/download/<filename>')
+def download_shared_file(filename):
+    config = _optional_storage_config()
+    if config.get('file_transfer_enabled') is not True:
+        return '文件传输功能未启用。', 404
+    if not can_manage_logs():
+        return '文件传输仅允许本机和局域网访问。', 403
+    folder = path_manager.get_shared_files_dir()
+    path = safe_child_path(folder, filename)
+    if not path:
+        return '非法文件名', 400
+    if not os.path.isfile(path):
+        return '文件不存在', 404
+    return send_from_directory(folder, filename, as_attachment=True)
+
+
+@app.route('/templates')
+def templates_page():
+    config = _optional_storage_config()
+    if config.get('templates_enabled') is not True:
+        return '模板库功能未启用。', 404
+    if not can_manage_logs():
+        return '模板库仅允许本机和局域网访问。', 403
+    folder = path_manager.get_templates_dir()
+    os.makedirs(folder, exist_ok=True)
+    _cleanup_managed_folder(folder, config.get('template_retention_days', 0))
+    return _optional_storage_page(
+        '常用模板', '模板保存在服务电脑根目录的 templates 文件夹中，可由局域网设备下载。',
+        _managed_file_rows(folder), '/templates/download')
+
+
+@app.route('/templates/download/<filename>')
+def download_template_file(filename):
+    config = _optional_storage_config()
+    if config.get('templates_enabled') is not True:
+        return '模板库功能未启用。', 404
+    if not can_manage_logs():
+        return '模板库仅允许本机和局域网访问。', 403
+    folder = path_manager.get_templates_dir()
+    path = safe_child_path(folder, filename)
+    if not path:
+        return '非法文件名', 400
+    if not os.path.isfile(path):
+        return '文件不存在', 404
+    return send_from_directory(folder, filename, as_attachment=True)
+
+
+def _format_file_size(size):
+    if size < 1024:
+        return '{} B'.format(size)
+    if size < 1024 * 1024:
+        return '{:.1f} KB'.format(size / 1024.0)
+    return '{:.1f} MB'.format(size / (1024.0 * 1024))
 
 
 @app.route('/preview/<filename>')
@@ -10207,7 +10558,10 @@ def on_view_config(icon, item):
 说明：
 • 端口设置保存后需要手动重新运行程序才能生效
 • 配置文件位于上面列出的路径，首次启动自动生成
-• port 为服务端口，scan_retention_days 为扫描文件保留天数
+• port、scan_retention_days 用于服务端口和扫描文件保留时长
+• poppler_enabled / poppler_path 控制 PDF 回退打印使用的 Poppler
+• file_transfer_enabled / file_transfer_retention_days 控制局域网文件传输
+• templates_enabled / template_retention_days 控制根目录模板库
 • 可通过托盘菜单修改端口和扫描文件保留时长"""
         
         show_message_box("info", "配置信息", config_info)
@@ -10559,6 +10913,9 @@ if __name__ == '__main__' and '--self-test' in sys.argv:
 
 if __name__ == '__main__':
     try:
+        poppler_path = get_poppler_path()
+        print("Poppler 路径: {}".format(poppler_path or "系统 PATH（未指定有效目录）"))
+        start_optional_storage_cleanup()
         debug_log('=' * 50)
         debug_log('DEBUG 会话开始 %s，日志文件: %s'
                   % (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), _get_debug_log_path()))
