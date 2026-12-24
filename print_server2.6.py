@@ -5,6 +5,7 @@
 import os
 import html
 import hmac
+import ipaddress
 import urllib.parse
 import secrets
 from flask import Flask, request, render_template_string, send_from_directory, send_file, redirect, url_for, flash, jsonify, after_this_request
@@ -24,6 +25,9 @@ import win32com.client as win32com_client
 # 托盘相关
 import threading
 import sys
+for _stream_name in ('stdout', 'stderr'):
+    if getattr(sys, _stream_name) is None:
+        setattr(sys, _stream_name, open(os.devnull, 'w', encoding='utf-8'))
 for _stream in (sys.stdout, sys.stderr):
     if _stream is not None and hasattr(_stream, 'reconfigure'):
         try:
@@ -91,7 +95,6 @@ if SCAN_DUPLEX_MAX_PAGES < 1:
 # 日志分级：仅由环境变量 LAN_PRINT_DEBUG=1 决定（由 debug 启动脚本设置）。
 # - debug 模式：控制台实时显示详细日志、不隐藏控制台、输出 debug_log.txt 与 print_log.txt
 # - 正常模式：隐藏控制台、不落盘任何日志文件（包括 print_log.txt）
-# 注意：与下方控制虚拟打印机显示的 DEBUG_MODE 区分，日志开关单独命名 VERBOSE_LOG。
 VERBOSE_LOG = os.environ.get('LAN_PRINT_DEBUG', '0').strip() in ('1', 'true', 'True', 'yes')
 
 
@@ -333,11 +336,6 @@ def _scan_task_get(task_id):
         return dict(t) if t is not None else None
 
 
-# 调试模式：如果True，则显示虚拟打印机（用于无物理打印机的测试环境）
-# 调试模式：如果False，则不显示虚拟打印机
-# 设置环境变量 PRINTING_DEBUG=1 或在此修改来启用
-DEBUG_MODE = False
-
 # Windows纸张大小常量
 DMPAPER_LETTER = 1
 DMPAPER_A4 = 9
@@ -409,6 +407,10 @@ class PathManager:
             self._resource_dir = sys._MEIPASS
             self._app_dir = os.path.dirname(sys.executable)
             self._data_dir = self._app_dir
+            # The portable release keeps the untouched runtime beside its marker.
+            if (os.path.basename(self._app_dir).lower() == 'runtime'
+                    and os.path.isfile(os.path.join(self._app_dir, 'config.default.json'))):
+                self._data_dir = os.path.dirname(self._app_dir)
         else:
             script_dir = os.path.dirname(os.path.abspath(__file__))
             self._resource_dir = script_dir
@@ -447,6 +449,17 @@ class PathManager:
 
 # 创建全局路径管理器实例
 path_manager = PathManager()
+
+
+def get_launch_command(arguments=None):
+    """Use the visible release entry point for startup and restart."""
+    arguments = list(arguments or [])
+    launcher = path_manager.get_data_path('LanPrinting.exe')
+    if path_manager.is_packaged and os.path.isfile(launcher):
+        return [launcher] + [arg for arg in arguments if arg != '--background']
+    if path_manager.is_packaged:
+        return [sys.executable] + arguments
+    return [sys.executable, os.path.abspath(__file__)] + arguments
 
 
 def get_poppler_path():
@@ -790,7 +803,8 @@ def set_scan_retention_days(days):
     """持久化扫描文件保留天数到配置。"""
     cfg = load_config() or {}
     cfg['scan_retention_days'] = int(days)
-    save_config(cfg)
+    if not save_config(cfg):
+        raise OSError('无法保存配置，请检查程序目录的写入权限')
     return int(days)
 
 
@@ -897,20 +911,33 @@ def monitor_service_health():
 
 # 使用路径管理器获取配置文件路径
 CONFIG_FILE = path_manager.get_config_path()
+DEFAULT_CONFIG = {'port': 5000, 'scan_retention_days': 7}
+_CONFIG_WRITE_NOTICE_SHOWN = False
 
 def load_config():
-    """加载配置文件"""
+    """Load user settings or create defaults once without overwriting a file."""
+    global _CONFIG_WRITE_NOTICE_SHOWN
     try:
-        if os.path.exists(CONFIG_FILE):
-            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-                config = json.load(f)
-                print(f" 配置文件加载成功: {CONFIG_FILE}")
-                return config
-        print("配置文件不存在，使用默认配置")
-        return {}
+        if not os.path.exists(CONFIG_FILE):
+            try:
+                with open(CONFIG_FILE, 'x', encoding='utf-8') as f:
+                    json.dump(DEFAULT_CONFIG, f, ensure_ascii=False, indent=2)
+                print("已创建默认配置文件: {}".format(CONFIG_FILE))
+            except FileExistsError:
+                pass
+            except OSError as e:
+                if not _CONFIG_WRITE_NOTICE_SHOWN:
+                    print("无法创建配置文件，暂用默认设置: {}".format(e))
+                    _CONFIG_WRITE_NOTICE_SHOWN = True
+                return dict(DEFAULT_CONFIG)
+        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+            config = json.load(f)
+        if not isinstance(config, dict):
+            raise ValueError('配置文件内容必须是 JSON 对象')
+        return dict(DEFAULT_CONFIG, **config)
     except Exception as e:
         print(f"配置文件加载失败: {e}，使用默认配置")
-        return {}
+        return dict(DEFAULT_CONFIG)
 
 def save_config(config):
     """保存配置文件"""
@@ -2389,12 +2416,12 @@ def detect_remote_desktop():
         return False
 
 def set_autostart(enable=True):
-    exe_path = sys.executable
+    command = subprocess.list2cmdline(get_launch_command())
     key = r'Software\\Microsoft\\Windows\\CurrentVersion\\Run'
     name = 'PrintServerApp'
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_ALL_ACCESS) as regkey:
         if enable:
-            winreg.SetValueEx(regkey, name, 0, winreg.REG_SZ, exe_path)
+            winreg.SetValueEx(regkey, name, 0, winreg.REG_SZ, command)
         else:
             try:
                 winreg.DeleteValue(regkey, name)
@@ -2937,31 +2964,12 @@ def api_trigger_scan():
             'client_ip': request.headers.get('X-Forwarded-For', '').split(',')[0].strip() or request.remote_addr
         }), 500
 
-# 虚拟打印机名称列表（这些不是真正的物理打印机）
-VIRTUAL_PRINTERS = {
-    '导出为WPS PDF', 'WPS PDF', 'Microsoft Print to PDF', 'Microsoft XPS Document Writer',
-    'Fax', '传真', 'OneNote', 'OneNote (Desktop)', 'Send To OneNote 2016',
-    'Adobe PDF', 'Foxit Reader PDF Printer', 'PDF Creator', 'CutePDF Writer',
-    'novaPDF', 'PDFCreator', 'Bullzip PDF Printer', 'doPDF', 'PDF24',
-    'Virtual PDF Printer', '虚拟PDF打印机', 'Send to Kindle', '发送到WPS高级打印'
-}
-
-def is_physical_printer(printer_name):
-    """保留实体设备的自定义名称，只额外识别 OneNote 的本地化和版本后缀。"""
-    if DEBUG_MODE:
-        return True
-    name = printer_name.strip()
-    return name not in VIRTUAL_PRINTERS and not re.match(
-        r'(?:(?:send\s+to|发送[至到])\s*)?(?:microsoft\s+)?onenote(?=$|[\s(（\[-])',
-        name, re.IGNORECASE)
-
-
 # 打印机缓存管理
 class PrinterCache:
     def __init__(self):
         self.cache_time = 0
         self.all_printers = []
-        self.physical_printers = []
+        self.printers = []
         self.default_printer = None
         self.cache_timeout = self._detect_cache_timeout()
 
@@ -2992,12 +3000,14 @@ class PrinterCache:
         import win32print, time
         try:
             self.all_printers = [p[2] for p in win32print.EnumPrinters(win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS)]
-            self.physical_printers = [p for p in self.all_printers if is_physical_printer(p)]
+            # Keep virtual devices such as OneNote and Print to PDF selectable.
+            # Their own drivers determine capabilities such as duplex support.
+            self.printers = list(self.all_printers)
             try:
                 default = win32print.GetDefaultPrinter()
-                self.default_printer = default if default in self.physical_printers else (self.physical_printers[0] if self.physical_printers else None)
+                self.default_printer = default if default in self.printers else (self.printers[0] if self.printers else None)
             except:
-                self.default_printer = self.physical_printers[0] if self.physical_printers else None
+                self.default_printer = self.printers[0] if self.printers else None
             self.cache_time = time.time()
             return True
         except Exception as e:
@@ -3007,7 +3017,7 @@ class PrinterCache:
     def get_printers(self):
         if not self.is_cache_valid():
             self.refresh_cache()
-        return self.physical_printers
+        return self.printers
 
     def get_default_printer(self):
         if not self.is_cache_valid():
@@ -3019,7 +3029,7 @@ class PrinterCache:
 printer_cache = PrinterCache()
 printer_cache.refresh_cache()
 ALL_PRINTERS = printer_cache.all_printers
-PRINTERS = printer_cache.physical_printers
+PRINTERS = printer_cache.printers
 
 def get_default_printer():
     """获取系统默认打印机 - 使用缓存优化"""
@@ -3032,8 +3042,8 @@ def refresh_printer_list():
         success = printer_cache.refresh_cache()
         if success:
             ALL_PRINTERS = printer_cache.all_printers
-            PRINTERS = printer_cache.physical_printers
-            print(f"打印机列表已刷新，检测到 {len(PRINTERS)} 台物理打印机")
+            PRINTERS = printer_cache.printers
+            print(f"打印机列表已刷新，检测到 {len(PRINTERS)} 台打印机")
         return success
     except Exception as e:
         print(f"刷新打印机列表失败: {e}")
@@ -3484,8 +3494,12 @@ HTML = '''
             .alert { padding: 12px; }
             .card-header.d-flex { align-items: flex-start; }
         }
-        .app-head, .app-brand, .mode-bar {display:flex;align-items:center;gap:12px}
+        .app-head, .app-brand, .app-tools, .mode-bar {display:flex;align-items:center;gap:12px}
         .app-head {justify-content:space-between;flex-wrap:wrap;margin-bottom:24px}
+        .app-tools {flex-wrap:wrap}
+        .log-link {display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:44px;padding:8px 12px;border:1px solid #d5dfed;border-radius:10px;color:#456080;text-decoration:none;font-size:14px;font-weight:600}
+        .log-link:hover {background:#edf2fa;color:#205cce}
+        .log-link:focus-visible {outline:3px solid #86b7fe;outline-offset:2px}
         .app-brand {text-decoration:none;color:#182f50}
         .app-brand h1 {margin:0;font-size:1.4rem;font-weight:700}
         .app-brand small {display:block;font-size:.8rem;color:#60728b;margin-top:2px}
@@ -3509,6 +3523,9 @@ HTML = '''
         #scannedFilesList input[type=checkbox] {width:18px;height:18px;accent-color:#205cce}
         @media (max-width: 767.98px) {
             .app-head {margin-bottom:16px}
+            .app-tools {width:100%;gap:8px}
+            .app-tools .mode-bar {width:auto;flex:1}
+            .app-tools .mode-bar .btn {min-width:64px;padding:8px 10px}
             .mode-bar {width:100%}
             .mode-bar .btn {flex:1;min-height:44px}
             #printButton {width:100%}
@@ -3555,10 +3572,18 @@ HTML = '''
             </svg>
             <div><h1>LanPrinting</h1><small>局域网打印与扫描</small></div>
         </a>
+        <div class="app-tools">
         <nav class="mode-bar" aria-label="功能切换">
             <button type="button" class="btn btn-outline-primary" id="printTabBtn" onclick="switchTab('print')">打印</button>
             <button type="button" class="btn btn-primary" id="scanTabBtn" onclick="switchTab('scan')">扫描</button>
         </nav>
+        {% if show_log_settings %}
+        <a class="log-link" href="/settings/logs">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 12h7m-7 4h7"/></svg>
+            日志管理
+        </a>
+        {% endif %}
+        </div>
     </header>
 
     <!-- 打印管理内容 -->
@@ -3579,7 +3604,7 @@ HTML = '''
                                 <option value="{{p}}" {% if p == default_printer %}selected{% endif %}>{{p}}{% if p == default_printer %} (默认){% endif %}</option>
                             {% endfor %}
                         {% else %}
-                            <option value="">未检测到实体打印机</option>
+                            <option value="">未检测到打印机</option>
                         {% endif %}
                     </select>
                     <div id="printerHint" class="form-text text-muted" role="status">
@@ -4268,7 +4293,7 @@ function refreshPrinterList() {
                     if (data.printers.includes(previous)) printerSelect.value = previous;
                     showAlert('success', data.message);
                 } else {
-                    printerSelect.add(new Option('未检测到实体打印机', ''));
+                    printerSelect.add(new Option('未检测到打印机', ''));
                 }
                 refreshPrinterInfo();
             } else {
@@ -8687,7 +8712,7 @@ def refresh_printers_api():
                 'success': True,
                 'printers': PRINTERS,
                 'default_printer': default_printer,
-                'message': f'已刷新，检测到 {len(PRINTERS)} 台物理打印机'
+                'message': f'已刷新，检测到 {len(PRINTERS)} 台打印机'
             })
         else:
             return jsonify({
@@ -9434,7 +9459,8 @@ def upload_file():
     return render_template_string(HTML, printers=PRINTERS, files=files, logs=logs, 
                                 printer_caps=printer_caps, default_printer=default_printer,
                                 env_status=env_status, current_port=current_port,
-                                port_from_config=port_from_config)
+                                port_from_config=port_from_config,
+                                show_log_settings=can_manage_logs())
  
 def _port_settings_page(message='', is_error=False):
     """Render the loopback-only port settings form."""
@@ -9522,37 +9548,67 @@ def port_settings():
         '已保存端口 {}。退出并重新启动程序后生效。'.format(new_port))
 
 
+_LOG_LAN_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
+    '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
+    '127.0.0.0/8', '::1/128', 'fc00::/7', 'fe80::/10',
+))
+
+
+def _is_log_lan_address(value):
+    try:
+        address = ipaddress.ip_address(value.split('%', 1)[0])
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        return any(address.version == network.version and address in network
+                   for network in _LOG_LAN_NETWORKS)
+    except ValueError:
+        return False
+
+
+def can_manage_logs():
+    """Allow direct local/LAN requests without trusting forwarded headers."""
+    if not _is_log_lan_address(request.remote_addr or ''):
+        return False
+    try:
+        host = urllib.parse.urlsplit('//' + request.host).hostname or ''
+        return (host.lower().rstrip('.') in ('localhost', socket.gethostname().lower())
+                or _is_log_lan_address(host))
+    except ValueError:
+        return False
+
+
+def _log_settings_response(message='', is_error=False, status=200):
+    response = app.make_response((_log_settings_page(message, is_error), status))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
 @app.route('/settings/logs', methods=['GET', 'POST'])
 def log_settings():
-    """Loopback-only log view and cleanup so tray actions need no modal dialogs."""
-    host = request.host.lower()
-    local_host = (
-        host in ('127.0.0.1', 'localhost')
-        or host.startswith('127.0.0.1:')
-        or host.startswith('localhost:')
-    )
-    if request.remote_addr not in ('127.0.0.1', '::1') or not local_host:
-        return '此设置仅允许本机访问', 403
+    """View and clean logs from this computer or its private network."""
+    if not can_manage_logs():
+        return '日志管理仅允许本机和局域网访问，请使用服务电脑的局域网 IP 地址。', 403
 
     if request.method == 'POST':
-        if not hmac.compare_digest(request.form.get('token', ''), LOG_SETTINGS_TOKEN):
-            return _log_settings_page('页面已过期，请从托盘菜单重新打开。', True), 403
+        if not hmac.compare_digest(request.form.get('token', '').encode('utf-8'),
+                                   LOG_SETTINGS_TOKEN.encode('ascii')):
+            return _log_settings_response('页面已过期，请刷新日志页面后重试。', True, 403)
         mode = request.form.get('mode', '')
         if mode not in ('count', 'date'):
-            return _log_settings_page('清理方式无效。', True), 400
+            return _log_settings_response('清理方式无效。', True, 400)
         try:
             removed = clean_print_log(mode)
             description = ('保留最近1000条' if mode == 'count' else '删除7天前记录')
             message = f'已{description}；清理了 {removed} 条。' if removed else '没有符合条件的旧记录。'
-            return _log_settings_page(message)
+            return _log_settings_response(message)
         except Exception as e:
-            return _log_settings_page(f'清理失败：{e}', True), 500
+            return _log_settings_response(f'清理失败：{e}', True, 500)
 
-    return _log_settings_page()
+    return _log_settings_response()
 
 
 def _log_settings_page(message='', is_error=False):
-    """Render a small, self-contained local log-management page."""
+    """Render the responsive log-management page."""
     try:
         size = os.path.getsize(LOG_FILE) if os.path.isfile(LOG_FILE) else 0
         size_text = '{:.1f} KB'.format(size / 1024.0)
@@ -9574,14 +9630,17 @@ def _log_settings_page(message='', is_error=False):
 *{box-sizing:border-box}body{margin:0;padding:20px;background:#f1f5fb;color:#172033;
 font:16px/1.6 "Segoe UI",Arial,sans-serif}main{max-width:760px;margin:4vh auto;padding:24px;
 background:#fff;border:1px solid #e5eaf2;border-radius:16px;box-shadow:0 14px 42px #17203314}
-h1{margin:0;font-size:1.4rem}p{color:#526078}.actions{display:flex;flex-wrap:wrap;gap:10px;margin:18px 0}
+h1{margin:0;font-size:1.4rem}p{color:#526078}.page-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+a{color:#205cce;text-decoration:none;display:inline-flex;align-items:center;min-height:44px}
+.actions{display:flex;flex-wrap:wrap;gap:10px;margin:18px 0}
 button{border:0;border-radius:9px;padding:11px 14px;color:white;background:#2563eb;font:inherit;cursor:pointer}
 button.secondary{background:#475569}.notice{padding:12px;border-radius:10px}ol{padding-left:28px}
 li{overflow-wrap:anywhere;margin:6px 0}.empty{color:#64748b}
 @media(max-width:600px){body{padding:10px}main{margin:2vh auto;padding:17px}.actions form{flex:1}
 button{width:100%}}
-</style></head><body><main><h1>日志管理</h1>
+</style></head><body><main><header class="page-head"><h1>日志管理</h1><a href="/">返回打印与扫描</a></header>
 <p>文件大小：__SIZE__。清理前会询问确认；关闭或取消确认窗口不会执行操作。</p>__NOTICE__
+<p>同一局域网内可访问此服务的设备均可查看和清理这里的打印日志。</p>
 <div class="actions">
 <form method="post"><input type="hidden" name="token" value="__TOKEN__">
 <input type="hidden" name="mode" value="count">
@@ -10001,12 +10060,32 @@ def show_console():
         import ctypes
         if not CONSOLE_WINDOW:
             CONSOLE_WINDOW = ctypes.windll.kernel32.GetConsoleWindow()
+        if not CONSOLE_WINDOW:
+            # CREATE_NO_WINDOW may attach a console without a visible HWND.
+            ctypes.windll.kernel32.FreeConsole()
+            if not ctypes.windll.kernel32.AllocConsole():
+                raise ctypes.WinError()
+            for stream_name, device, mode in (
+                    ('stdin', 'CONIN$', 'r'),
+                    ('stdout', 'CONOUT$', 'w'),
+                    ('stderr', 'CONOUT$', 'w')):
+                old_stream = getattr(sys, stream_name, None)
+                if old_stream is not None:
+                    try:
+                        old_stream.close()
+                    except Exception:
+                        pass
+                setattr(sys, stream_name, open(
+                    device, mode, encoding=locale.getpreferredencoding(False),
+                    errors='replace' if stream_name == 'stdin' else 'backslashreplace',
+                    buffering=1 if stream_name != 'stdin' else -1))
+            CONSOLE_WINDOW = ctypes.windll.kernel32.GetConsoleWindow()
         if CONSOLE_WINDOW:
             ctypes.windll.user32.ShowWindow(CONSOLE_WINDOW, 1)  # SW_SHOWNORMAL
             ctypes.windll.user32.SetForegroundWindow(CONSOLE_WINDOW)
             CONSOLE_VISIBLE = True
-    except:
-        pass
+    except Exception as e:
+        print("无法显示控制台: {}".format(e))
 
 def hide_console():
     """隐藏控制台窗口"""
@@ -10127,8 +10206,9 @@ def on_view_config(icon, item):
 
 说明：
 • 端口设置保存后需要手动重新运行程序才能生效
-• 配置文件保存在用户桌面目录  
-• 可通过托盘菜单修改端口设置"""
+• 配置文件位于上面列出的路径，首次启动自动生成
+• port 为服务端口，scan_retention_days 为扫描文件保留天数
+• 可通过托盘菜单修改端口和扫描文件保留时长"""
         
         show_message_box("info", "配置信息", config_info)
     except Exception as e:
@@ -10157,7 +10237,7 @@ def on_reset_config(icon, item):
                     import subprocess
                     import sys
                     icon.stop()
-                    subprocess.Popen([sys.executable] + sys.argv)
+                    subprocess.Popen(get_launch_command(sys.argv[1:]))
                     sys.exit(0)
                 else:
                     show_message_box("info", "提示", "配置文件不存在，当前已是默认配置")
@@ -10233,14 +10313,6 @@ def on_clear_console(icon, item):
         clear_console()
 
 
-def on_open_qr_plugin(icon, item):
-    """在默认浏览器中打开二维码生成浏览器插件的下载链接"""
-    try:
-        import webbrowser
-        webbrowser.open('https://ext.se.360.cn/webstore/detail/afpbjjgbdimpioenaedcjgkaigggcdpp')
-    except Exception as e:
-        print(f"打开二维码插件链接失败: {e}")
-
 def build_menu(icon):
     autostart = get_autostart()
     ip = get_local_ip()
@@ -10298,7 +10370,6 @@ def build_menu(icon):
         )),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem('LanPrinting 项目主页', on_open_github),
-        pystray.MenuItem('二维码生成插件', on_open_qr_plugin),
         pystray.MenuItem('退出', on_quit)
     )
  
@@ -10508,12 +10579,15 @@ if __name__ == '__main__':
             
             CONSOLE_WINDOW = kernel32.GetConsoleWindow()
 
-            if VERBOSE_LOG:
+            if '--background' in sys.argv:
+                CONSOLE_VISIBLE = False
+            elif VERBOSE_LOG:
                 # DEBUG 模式：保持控制台可见，不等待、不隐藏，便于实时查看日志
                 CONSOLE_VISIBLE = True
                 print("\n[DEBUG模式] 控制台保持可见，详细日志实时显示并写入 debug_log.txt")
             elif CONSOLE_WINDOW:
-                print("\n按任意键可在5秒内保留控制台窗口，否则程序将隐藏控制台...")
+                print("\n按任意键可在5秒内保留控制台窗口，否则尝试隐藏控制台。")
+                print("Windows Terminal 可能保留任务栏窗口；便携包请用根目录 LanPrinting.exe 后台启动。")
                 print("\n程序在托盘栏运行，右键程序图标，最上方第一个就是IP端口信息...")
                 print("\n局域网下的其他设备可在浏览器地址栏里输入该IP端口，访问可视化网页，进行打印和扫描操作...")
                 sys.stdout.flush()
@@ -10641,14 +10715,14 @@ if __name__ == '__main__':
             print("      完整功能可用")
             print("      支持网络打印机参数获取")
         
-        print(f"检测到 {len(PRINTERS)} 台物理打印机")
+        print(f"检测到 {len(PRINTERS)} 台打印机")
         if PRINTERS:
             for i, printer in enumerate(PRINTERS[:3], 1):  # 只显示前3台
                 print(f"   {i}. {printer}")
             if len(PRINTERS) > 3:
                 print(f"   ... 还有 {len(PRINTERS) - 3} 台打印机")
         else:
-            print("未检测到实体打印机，仍可使用扫描功能。连接打印机并安装驱动后，在打印页点击刷新。")
+            print("未检测到打印机，仍可使用扫描功能。连接打印机并安装驱动后，在打印页点击刷新。")
         
         print("服务器将启动在: http://{}:{}".format(local_ip, port))
         print("=" * 60)

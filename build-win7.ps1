@@ -42,7 +42,8 @@ try {
 foreach ($file in @('print_server2.6.py', 'print_server2.6.spec', 'file_paths.py',
                     'print_tasks.py', 'photo_print.py',
                     'scan_image_utils.py', 'requirements-win7.txt', 'logo.ico',
-                    'bootstrap.min.css', 'bootstrap.bundle.min.js', 'LICENSE')) {
+                    'bootstrap.min.css', 'bootstrap.bundle.min.js', 'LICENSE',
+                    'launcher.py', 'launcher.spec', 'config.default.json')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $src
 }
 $priorCache = $env:PYINSTALLER_CONFIG_DIR
@@ -52,6 +53,7 @@ try {
     $env:Path = "$work\tools;$env:SystemRoot\System32;$env:SystemRoot"
     $env:PYINSTALLER_CONFIG_DIR = Join-Path $work 'cache'
     Run-Python -m PyInstaller --log-level WARN print_server2.6.spec
+    Run-Python -m PyInstaller --log-level WARN launcher.spec
 } finally {
     $env:PYINSTALLER_CONFIG_DIR = $priorCache
     $env:Path = $priorPath
@@ -59,20 +61,40 @@ try {
 }
 $bundle = Join-Path $src 'dist\print_server2.6'
 foreach ($file in @('print_server2.6.exe', 'python38.dll', 'logo.ico', 'bootstrap.min.css',
-                    'bootstrap.bundle.min.js', 'LICENSE', 'win32print.pyd', 'win32gui.pyd')) {
+                    'bootstrap.bundle.min.js', 'LICENSE', 'win32print.pyd', 'win32gui.pyd',
+                    'config.default.json')) {
     if (!(Test-Path -LiteralPath (Join-Path $bundle $file) -PathType Leaf)) {
         throw "Missing bundle file: $file"
     }
 }
+$release = Join-Path $work 'release\LanPrinting'
+New-Item -ItemType Directory -Path $release -Force | Out-Null
+Copy-Item -LiteralPath $bundle -Destination (Join-Path $release 'runtime') -Recurse
+Copy-Item -LiteralPath (Join-Path $src 'dist\LanPrinting.exe') -Destination $release
+foreach ($file in @('debug.cmd', '使用说明.txt')) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $release
+}
+foreach ($directory in @('scanned_files', 'uploads')) {
+    New-Item -ItemType Directory -Path (Join-Path $release $directory) | Out-Null
+}
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 $zip = Join-Path (Resolve-Path -LiteralPath $OutputDir).Path 'lan-printing-win7-x64.zip'
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-[IO.Compression.ZipFile]::CreateFromDirectory($bundle, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
+[IO.Compression.ZipFile]::CreateFromDirectory($release, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
 $smoke = Join-Path $work 'smoke'
 [IO.Compression.ZipFile]::ExtractToDirectory($zip, $smoke)
-Push-Location -LiteralPath $smoke
+Push-Location -LiteralPath (Join-Path $smoke 'LanPrinting')
 try {
-    $result = & '.\print_server2.6\print_server2.6.exe' --self-test
+    foreach ($file in @('LanPrinting.exe', 'debug.cmd',
+                        '使用说明.txt', 'runtime\config.default.json')) {
+        if (!(Test-Path -LiteralPath $file -PathType Leaf)) {
+            throw "Missing portable package file: $file"
+        }
+    }
+    if (Test-Path -LiteralPath 'config.json') {
+        throw 'The portable package must not overwrite an existing user configuration.'
+    }
+    $result = & '.\runtime\print_server2.6.exe' --self-test
     if ($LASTEXITCODE -ne 0 -or $result -notcontains 'LANPRINT_SELF_TEST_OK') {
         throw "Packaged self-test failed: $result"
     }

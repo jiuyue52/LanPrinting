@@ -1,0 +1,4 @@
+{
+  "port": 5000,
+  "scan_retention_days": 7
+}

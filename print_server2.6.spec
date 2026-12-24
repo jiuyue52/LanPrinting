@@ -6,7 +6,8 @@ from importlib.metadata import distribution
 from pathlib import Path
 
 name = 'print_server2.6'
-assets = ['logo.ico', 'bootstrap.min.css', 'bootstrap.bundle.min.js', 'LICENSE']
+assets = ['logo.ico', 'bootstrap.min.css', 'bootstrap.bundle.min.js', 'LICENSE',
+          'config.default.json']
 datas = [(file, '.') for file in assets]
 
 # Include the Python license and each installed dependency's license notices.

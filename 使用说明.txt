@@ -1,0 +1,27 @@
+LanPrinting 局域网打印与扫描
+
+1. 将整个 LanPrinting 文件夹解压到有写入权限、方便长期保存的位置。
+2. 双击 LanPrinting.exe 启动，程序会在右下角托盘运行。
+3. 右键托盘图标查看服务地址，在手机或电脑浏览器中打开。
+
+文件夹说明
+
+scanned_files   扫描结果。扫描件也可以在网页下载和管理。
+uploads         上传打印时使用的临时文件，不适合长期保存资料。
+runtime         程序文件与运行依赖，请保留完整，不要单独移动其中的文件。
+debug.cmd       出现启动问题时运行，显示诊断窗口并写入诊断日志。
+
+首次启动会在本目录自动创建 config.json，默认端口为 5000，
+扫描文件默认保留 7 天。可以通过托盘菜单调整设置，无需手动编辑。
+下载扫描文件会取走对应源文件，扫描文件也会按保留时长自动清理。
+
+升级时请先退出旧程序，保留原有 config.json、scanned_files 和 uploads，
+再替换 LanPrinting.exe、runtime、debug.cmd 和本说明。
+压缩包不附带可覆盖现有配置的 config.json。
+
+本包以 Windows 7 SP1 x64 为兼容目标，Windows 10/11 也可使用。
+Win7 需要系统具备 Universal C Runtime，具体说明见项目 README。
+当前没有公司 Win7 与打印机、扫描仪的实机验证结果。
+
+项目主页
+https://github.com/jiuyue52/LanPrinting

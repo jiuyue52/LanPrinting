@@ -1,6 +1,7 @@
 """Exercise the upload, receipt and cleanup routes without using a real printer."""
 import importlib.util
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -37,6 +38,9 @@ class PrintWorkflowTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.folder = Path(directory.name)
+        config_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(config_directory.cleanup)
+        self.server.CONFIG_FILE = str(Path(config_directory.name) / 'config.json')
         self.server.UPLOAD_FOLDER = directory.name
         self.server.PRINT_TASKS = print_tasks.PrintTasks()
         self.server.PRINT_TASKS._running = True
@@ -61,31 +65,49 @@ class PrintWorkflowTests(unittest.TestCase):
             self.server.PRINT_TASKS._refresh('前台', [token])
         return self.client.get('/api/print_tasks', query_string={'token': token}).json['tasks'][0]
 
-    def test_refresh_filters_onenote_variants_and_allows_scanning_without_printers(self):
+    def test_refresh_keeps_virtual_printers_and_allows_scanning_without_printers(self):
         virtual = ['OneNote（桌面版）', '发送到 OneNote 2016', 'OneNote for Windows 10',
                    'Send To OneNote 2013', 'Microsoft Print to PDF']
         physical = ['前台', '研发 OneNote 组', 'OneNotebook', 'HP 传真一体机']
         devices = [(0, '', name) for name in virtual]
         with patch.multiple(self.server, printer_cache=self.server.PrinterCache(),
-                            ALL_PRINTERS=[], PRINTERS=[], DEBUG_MODE=False), \
+                            ALL_PRINTERS=[], PRINTERS=[]), \
                 patch('win32print.EnumPrinters', return_value=devices), \
                 patch('win32print.GetDefaultPrinter', return_value=virtual[0]):
-            empty = self.client.get('/api/refresh_printers').json
+            restored_virtual = self.client.get('/api/refresh_printers').json
+            self.assertEqual(restored_virtual['printers'], virtual)
+            self.assertEqual(restored_virtual['default_printer'], virtual[0])
+            page = self.client.get('/').get_data(as_text=True)
+            self.assertIn('Microsoft Print to PDF', page)
+            self.assertIn('OneNote（桌面版）', page)
+
+            with patch('win32print.EnumPrinters', return_value=[]), \
+                    patch('win32print.GetDefaultPrinter', side_effect=OSError('no printer')):
+                empty = self.client.get('/api/refresh_printers').json
             self.assertEqual(empty['printers'], [])
             self.assertIsNone(empty['default_printer'])
             page = self.client.get('/').get_data(as_text=True)
-            self.assertIn('未检测到实体打印机', page)
+            self.assertIn('未检测到打印机', page)
             self.assertRegex(page, r'id="printButton"\s+disabled')
             self.assertIn('id="scanTabBtn"', page)
             self.assertEqual(self.upload().status_code, 400)
             self.print_photo.assert_not_called()
+
             devices.extend((0, '', name) for name in physical)
             restored = self.client.get('/api/refresh_printers').json
-            self.assertEqual(restored['printers'], physical)
-            self.assertEqual(restored['default_printer'], physical[0])
-            self.server.DEBUG_MODE = True
-            self.assertEqual(self.client.get('/api/refresh_printers').json['printers'],
-                             virtual + physical)
+            self.assertEqual(restored['printers'], virtual + physical)
+            self.assertEqual(restored['default_printer'], virtual[0])
+            for name, duplex in ((virtual[-1], False), (physical[0], True)):
+                caps = {'duplex_support': duplex, 'duplex_modes':
+                        ['long_edge', 'short_edge'] if duplex else []}
+                with patch.object(self.server, 'get_printer_capabilities',
+                                  return_value=caps) as query:
+                    response = self.client.get('/api/printer_info',
+                                               query_string={'printer': name}).json
+                query.assert_called_once_with(name)
+                self.assertEqual(response['capabilities']['duplex_support'], duplex)
+                self.assertEqual(response['capabilities']['duplex_modes'],
+                                 caps['duplex_modes'])
 
     def test_driver_duplex_flag_does_not_change_requested_flip_edge(self):
         for flag in (0, 1):
@@ -103,7 +125,7 @@ class PrintWorkflowTests(unittest.TestCase):
                     self.assertEqual(self.server.validate_duplex_setting('前台', requested),
                                      requested if flag else 1)
 
-    def test_tray_log_page_is_loopback_only_and_cancel_or_invalid_post_is_safe(self):
+    def test_log_page_is_private_lan_available_and_rejects_public_or_bad_host(self):
         self.server.LOG_FILE = str(self.folder / 'print_log.txt')
         self.path = Path(self.server.LOG_FILE)
         old = (datetime.now() - timedelta(days=8)).strftime('%Y-%m-%d %H:%M:%S') + ' old\n'
@@ -111,21 +133,101 @@ class PrintWorkflowTests(unittest.TestCase):
         self.path.write_text(old + current, encoding='utf-8')
         page = self.client.get('/settings/logs')
         self.assertEqual(page.status_code, 200)
+        self.assertIn('no-store', page.headers['Cache-Control'])
         self.assertIn('old', page.get_data(as_text=True))
+        self.assertIn('返回打印与扫描', page.get_data(as_text=True))
         self.assertEqual(self.client.get('/settings/logs', headers={
-            'Host': 'print.example'}).status_code, 403)
+            'Host': 'print.example'}, environ_overrides={
+                'REMOTE_ADDR': '192.168.1.55'}).status_code, 403)
+        self.assertEqual(self.client.get('/settings/logs', headers={
+            'Host': '192.168.1.10:5000'}, environ_overrides={
+                'REMOTE_ADDR': '8.8.8.8',
+                'HTTP_X_FORWARDED_FOR': '192.168.1.55'}).status_code, 403)
+        phone_home = self.client.get('/', headers={
+            'Host': '192.168.1.10:5000'}, environ_overrides={
+                'REMOTE_ADDR': '192.168.1.55'})
+        self.assertIn('href="/settings/logs"', phone_home.get_data(as_text=True))
+        self.assertEqual(self.client.get('/settings/port', headers={
+            'Host': '192.168.1.10:5000'}, environ_overrides={
+                'REMOTE_ADDR': '192.168.1.55'}).status_code, 403)
+
         self.assertEqual(self.client.post('/settings/logs', data={
-            'token': 'wrong', 'mode': 'date'}).status_code, 403)
+            'token': 'wrong', 'mode': 'date'}, headers={
+                'Host': '192.168.1.10:5000'}, environ_overrides={
+                    'REMOTE_ADDR': '192.168.1.55'}).status_code, 403)
         self.assertEqual(self.path.read_text(encoding='utf-8'), old + current)
         token = self.server.LOG_SETTINGS_TOKEN
         self.assertEqual(self.client.post('/settings/logs', data={
-            'token': token, 'mode': 'other'}).status_code, 400)
+            'token': token, 'mode': 'other'}, headers={
+                'Host': '192.168.1.10:5000'}, environ_overrides={
+                    'REMOTE_ADDR': '172.20.0.8'}).status_code, 400)
         self.assertEqual(self.path.read_text(encoding='utf-8'), old + current)
         cleaned = self.client.post('/settings/logs', data={
-            'token': token, 'mode': 'date'})
+            'token': token, 'mode': 'date'}, headers={
+                'Host': '192.168.1.10:5000'}, environ_overrides={
+                    'REMOTE_ADDR': '10.3.4.5'})
         self.assertEqual(cleaned.status_code, 200)
         self.assertNotIn('old', self.path.read_text(encoding='utf-8'))
         self.assertIn('current', self.path.read_text(encoding='utf-8'))
+
+    def test_log_private_network_ranges_are_explicit(self):
+        for address in ('172.16.0.1', '172.31.255.254', '10.8.0.2',
+                        '192.168.1.2', '127.0.0.1', '::1', 'fd12:3456::2',
+                        'fe80::1%12'):
+            with self.subTest(address=address):
+                self.assertTrue(self.server._is_log_lan_address(address))
+        for address in ('172.15.255.255', '172.32.0.1', '100.64.0.1',
+                        '192.0.2.1', '8.8.8.8'):
+            with self.subTest(address=address):
+                self.assertFalse(self.server._is_log_lan_address(address))
+
+    def test_missing_config_creates_documented_defaults_and_preserves_user_values(self):
+        self.server.CONFIG_FILE = str(self.folder / 'config.json')
+        self.server._CONFIG_WRITE_NOTICE_SHOWN = False
+        config = self.server.load_config()
+        self.assertEqual(config, {'port': 5000, 'scan_retention_days': 7})
+        self.assertEqual(json.loads(Path(self.server.CONFIG_FILE).read_text(encoding='utf-8')),
+                         config)
+        template = Path(__file__).resolve().parents[1] / 'config.default.json'
+        self.assertEqual(json.loads(template.read_text(encoding='utf-8')), config)
+        self.assertEqual(self.server.load_config(), config)
+        Path(self.server.CONFIG_FILE).write_text(
+            '{"port": 8123, "scan_retention_days": 30, "future_option": true}',
+            encoding='utf-8')
+        loaded = self.server.load_config()
+        self.assertEqual(loaded['port'], 8123)
+        self.assertEqual(loaded['scan_retention_days'], 30)
+        self.assertTrue(loaded['future_option'])
+        self.assertTrue(self.server.save_port_config(8124))
+        self.assertEqual(self.server.load_config()['scan_retention_days'], 30)
+        self.assertEqual(self.server.load_config()['future_option'], True)
+
+    def test_portable_layout_keeps_data_outside_runtime_and_autostart_uses_launcher(self):
+        root = self.folder / '打印工具 with spaces'
+        runtime = root / 'runtime'
+        runtime.mkdir(parents=True)
+        executable = runtime / 'print_server2.6.exe'
+        launcher = root / 'LanPrinting.exe'
+        executable.touch()
+        launcher.touch()
+        marker = runtime / 'config.default.json'
+        with patch.object(sys, '_MEIPASS', str(runtime), create=True), \
+                patch.object(sys, 'executable', str(executable)):
+            standalone = self.server.PathManager()
+            self.assertEqual(Path(standalone.get_scan_dir()), runtime / 'scanned_files')
+            marker.write_text('{}', encoding='utf-8')
+            portable = self.server.PathManager()
+            self.assertEqual(Path(portable.get_scan_dir()), root / 'scanned_files')
+            self.assertEqual(Path(portable.get_config_path()), root / 'config.json')
+            self.assertEqual(Path(portable.get_resource_path('logo.ico')), runtime / 'logo.ico')
+            with patch.object(self.server, 'path_manager', portable), \
+                    patch.object(self.server.winreg, 'OpenKey'), \
+                    patch.object(self.server.winreg, 'SetValueEx') as save_registry:
+                self.assertEqual(self.server.get_launch_command(['--background', '--port=8123']),
+                                 [str(launcher), '--port=8123'])
+                self.server.set_autostart(True)
+                self.assertEqual(save_registry.call_args.args[-1],
+                                 self.server.subprocess.list2cmdline([str(launcher)]))
 
     def test_manual_log_cleanup_keeps_only_requested_records(self):
         self.server.LOG_FILE = str(self.folder / 'print_log.txt')
