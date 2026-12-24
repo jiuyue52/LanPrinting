@@ -557,7 +557,8 @@ class ServiceManager:
         self.restart_cooldown = 300       # 5分钟冷却
         self.restart_count = 0
         self.last_restart_time = 0
-        print("服务管理参数已统一设置：检查间隔600秒，最多重启5次，冷却300秒")
+        print(_safe_console_text(
+            "服务管理参数已统一设置：检查间隔600秒，最多重启5次，冷却300秒"))
     
     def set_restart(self, port):
         """设置重启标志和新端口"""
